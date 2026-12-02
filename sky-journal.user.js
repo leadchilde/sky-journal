@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         跳伞航班记录仪
 // @namespace    dsh.local/sky-journal
-// @version      1.4.0
+// @version      1.4.1
 // @description  记录每一班「极限跳伞」：安全线、押注、开伞倍数、赔付与盈亏；策略执行器支持固定/百分比/连亏阶梯注额与风控；概览图可调窗口并悬停看数值；可离线回放并估算资金亏光概率。数据只存在本机。
 // @author       DSH
 // @license      MIT
@@ -315,6 +315,8 @@
     log: [],
     stopReason: '',
     lastActionAt: 0,
+    mode: 'foreground',
+    wakeLock: null,
   };
 
   function loadStrategy() {
@@ -529,6 +531,24 @@
   const GROWTH = 1.13; // 每秒 +13%，和站点一致
   const BOARD_WAIT_MS = 2000; // 进入可登机阶段后固定等 2s 再点登机
   const RETRY_MS = 500; // 找不到按钮时的重试间隔
+  const BG_TIMER_MS = 1000; // 后台模式定时器兜底间隔
+
+  /** 纯函数：页面隐藏 → 后台模式（按帧判断），可见 → 前台模式（定时器外推） */
+  function modeFromHidden(hidden) {
+    return hidden === true ? 'background' : 'foreground';
+  }
+
+  /** 纯函数：帧驱动登机——距进入可登机阶段已满等待时间（≥2000ms）才允许点 */
+  function boardWaitReady(fromTs, nowTs, wait) {
+    const from = asNum(fromTs, 0);
+    if (!from) return false;
+    return asNum(nowTs, 0) - from >= Math.max(0, asNum(wait, BOARD_WAIT_MS));
+  }
+
+  /** 纯函数：帧驱动重试——没有排定重试时间，或已到点 */
+  function retryDue(retryAt, nowTs) {
+    return !(asNum(retryAt, 0) > asNum(nowTs, 0));
+  }
 
   function roundState(rid, n) {
     let r = runner.rounds.get(rid);
@@ -670,13 +690,20 @@
   function maybeBoard(state, r) {
     if (state.phase !== 'betting') return;
     if (!runner.cfg.autoBoard || r.boarded || r.boarding || runner.cooldownLeft > 0) return;
-    if (r.boardRetryAt && Date.now() < r.boardRetryAt) return;
+    // 重试也是帧驱动：有帧（或兜底定时器）才检查，到点才重试
+    if (!retryDue(r.boardRetryAt, Date.now())) return;
     if (boardedInDom(state)) {
       r.boarded = true;
       return;
     }
     const left = (Number(state.phaseEndsAt) || 0) - (Number(state.serverNow) || Date.now());
         if (left > BOARD_WAIT_MS) {
+          // 帧驱动等待：记录进入可登机阶段的时间，之后每帧检查「已过 ≥2000ms」再点
+          if (!r.boardWaitFrom) {
+            r.boardWaitFrom = Date.now();
+            return;
+          }
+          if (!boardWaitReady(r.boardWaitFrom, Date.now())) return;
           const plan = runnerBetPlan();
           const bet = plan.bet;
           if (runnerBank() < bet) {
@@ -716,65 +743,63 @@
             );
             return;
           }
-          r.boarding = true; // 2s 等待 + 点击期间挡住重复帧
-          const sid = runner.sessionId;
-          setTimeout(() => {
-            try {
-              if (!runner.running || sid !== runner.sessionId || r.done) return;
-              // 点击前再校验一次：值可能被站点 format / clamp，按钮也可能刚被禁用
-              const bs2 = boardButtonState();
-              const input2 = findBetInput() || input;
-              if (readBetValue(input2) !== bet) {
-                const fix = writeBetValue(input2, bet);
-                if (!fix.ok) {
-                  r.boarding = false;
-                  r.boardRetryAt = Date.now() + RETRY_MS;
-                  stratLog(
-                    `#${r.n} 点击前押注框变成 ${fmtInt(fix.actual)}（目标 ${fmtInt(bet)}），${RETRY_MS}ms 后重试`,
-                    'dn'
-                  );
-                  return;
-                }
-              }
-              if (bs2.state === 'disabled') {
+          r.boarding = true; // 点击期间挡住重复帧（本帧同步执行，下一帧前复位）
+          try {
+            // 点击前再校验一次：值可能被站点 format / clamp，按钮也可能刚被禁用
+            const bs2 = boardButtonState();
+            const input2 = findBetInput() || input;
+            if (readBetValue(input2) !== bet) {
+              const fix = writeBetValue(input2, bet);
+              if (!fix.ok) {
                 r.boarding = false;
                 r.boardRetryAt = Date.now() + RETRY_MS;
                 stratLog(
-                  `#${r.n} 登机按钮被禁用${bs2.reason ? `：${bs2.reason}` : ''}，${RETRY_MS}ms 后重试`,
+                  `#${r.n} 点击前押注框变成 ${fmtInt(fix.actual)}（目标 ${fmtInt(bet)}），${RETRY_MS}ms 后重试`,
                   'dn'
                 );
                 return;
               }
-              const b2 = bs2.state === 'ready' ? bs2.btn : null;
-              if (b2) {
-                b2.click();
-                r.boarded = true;
-                r.bet = bet;
-                r.boardedAt = Date.now();
-                stratLog(
-                  `#${r.n} 实际下注 ${fmtInt(bet)}${
-                    plan.aligned ? `（已按 100 对齐，原算 ${fmtInt(plan.raw)}）` : ''
-                  }`,
-                  'n'
-                );
-                // 点击后等待并确认一次；不重复点同一个按钮
-                setTimeout(() => {
-                  if (!runner.running || sid !== runner.sessionId || r.done) return;
-                  if (!boardedInDom(state)) stratLog(`#${r.n} 登机点击已发出，等状态确认`, 'n');
-                }, 500);
-              } else if (boardedInDom(state)) {
-                r.boarded = true;
-                r.bet = bet;
-                stratLog(`#${r.n} 已登机（页面状态确认）`, 'n');
-              } else {
-                r.boarding = false;
-                r.boardRetryAt = Date.now() + RETRY_MS;
-                stratLog(`#${r.n} 登机按钮还没出现，${RETRY_MS}ms 后重试`, 'dn');
-              }
-            } finally {
-              scheduleRender(true);
             }
-          }, BOARD_WAIT_MS);
+            if (bs2.state === 'disabled') {
+              r.boarding = false;
+              r.boardRetryAt = Date.now() + RETRY_MS;
+              stratLog(
+                `#${r.n} 登机按钮被禁用${bs2.reason ? `：${bs2.reason}` : ''}，${RETRY_MS}ms 后重试`,
+                'dn'
+              );
+              return;
+            }
+            const b2 = bs2.state === 'ready' ? bs2.btn : null;
+            if (b2) {
+              b2.click();
+              r.boarded = true;
+              r.bet = bet;
+              r.boardedAt = Date.now();
+              stratLog(
+                `#${r.n} 实际下注 ${fmtInt(bet)}${
+                  plan.aligned ? `（已按 100 对齐，原算 ${fmtInt(plan.raw)}）` : ''
+                }`,
+                'n'
+              );
+              // 点击后等一拍再确认一次；不重复点同一个按钮
+              const sid = runner.sessionId;
+              setTimeout(() => {
+                if (!runner.running || sid !== runner.sessionId || r.done) return;
+                if (!boardedInDom(state)) stratLog(`#${r.n} 登机点击已发出，等状态确认`, 'n');
+              }, 500);
+            } else if (boardedInDom(state)) {
+              r.boarded = true;
+              r.bet = bet;
+              stratLog(`#${r.n} 已登机（页面状态确认）`, 'n');
+            } else {
+              r.boarding = false;
+              r.boardRetryAt = Date.now() + RETRY_MS;
+              stratLog(`#${r.n} 登机按钮还没出现，${RETRY_MS}ms 后重试`, 'dn');
+            }
+          } finally {
+            r.boarding = false;
+            scheduleRender(true);
+          }
     }
 
   }
@@ -889,8 +914,21 @@
       );
     }
     if (!runner.cfg.autoBoard && !runner.cfg.autoDeploy) stratLog('自动登机/开伞都关着：本次不会点任何站点按钮', 'n');
-    if (runner.timer) clearInterval(runner.timer);
-    // 40ms 快循环：不等 socket 帧，用本地时钟外推倍数来抓开伞时机
+    syncRunnerTimer();
+    scheduleRender(true);
+  }
+
+  /**
+   * 执行器定时器：前台 40ms 外推抓开伞；后台 1000ms 只做兜底。
+   * 精度来源是 socket 帧（后台也会照常推送），定时器只在帧间隙补。
+   */
+  function syncRunnerTimer() {
+    if (runner.timer) {
+      clearInterval(runner.timer);
+      runner.timer = 0;
+    }
+    if (!runner.running) return;
+    const gap = runner.mode === 'background' ? BG_TIMER_MS : 40;
     runner.timer = setInterval(() => {
       try {
         if (!runner.running) return;
@@ -902,8 +940,40 @@
       } catch {
         /* ignore */
       }
-    }, 40);
-    scheduleRender(true);
+    }, gap);
+  }
+
+  /** Screen Wake Lock 防锁屏：可见时请求；不支持 / 被拒绝一律静默忽略 */
+  async function requestWakeLock() {
+    try {
+      if (typeof navigator === 'undefined' || !navigator.wakeLock) return;
+      if (document.visibilityState !== 'visible') return;
+      runner.wakeLock = await navigator.wakeLock.request('screen');
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** 前台 ↔ 后台自动切换（Page Visibility API），不提供用户开关 */
+  function applyRunnerMode() {
+    const m = modeFromHidden(typeof document !== 'undefined' && document.hidden);
+    if (runner.mode === m) return;
+    runner.mode = m;
+    if (runner.running) {
+      stratLog(
+        m === 'background'
+          ? '已切到后台模式：开伞按帧判断，定时器降为 1s 兜底'
+          : '已切回前台模式：恢复 40ms 定时器外推',
+        'n'
+      );
+    }
+    syncRunnerTimer();
+    if (m === 'background') {
+      runner.wakeLock = null; // 浏览器在页面隐藏时自动释放
+    } else {
+      void requestWakeLock();
+    }
+    scheduleRender(false);
   }
 
   /** 站点上可点击的登机 / 开伞按钮位置 */
@@ -2693,8 +2763,9 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
     if (!runner.running && runner.blockNotice) {
       return `<b class="dn">无法启动</b>：${esc(runner.blockNotice)} · 押 ${st.rounds} 班 · 净额 <b class="${st.net >= 0 ? 'up' : 'dn'}">${signed(st.net)}</b>${dailyNote}`;
     }
+    const modeText = runner.mode === 'background' ? '后台模式：按帧判断' : '前台模式：定时器外推';
     if (runner.running) {
-      return `<b class="live">运行中</b> · ${phaseText}${multNow ? ` · 当前 ×${multNow.toFixed(2)}` : ''} · 第 ${runner.seenRounds}/${c.maxRounds} 班 · 押 ${st.rounds} 班 · 净额 <b class="${st.net >= 0 ? 'up' : 'dn'}">${signed(st.net)}</b>${dailyNote}${
+      return `<b class="live">运行中</b> · ${modeText} · ${phaseText}${multNow ? ` · 当前 ×${multNow.toFixed(2)}` : ''} · 第 ${runner.seenRounds}/${c.maxRounds} 班 · 押 ${st.rounds} 班 · 净额 <b class="${st.net >= 0 ? 'up' : 'dn'}">${signed(st.net)}</b>${dailyNote}${
         runner.cooldownLeft > 0 ? ` · 冷却剩 ${runner.cooldownLeft} 班` : rk.betMode === 'ladder' ? ` · 连亏 ${runner.lossStreak}` : ''
       }`;
     }
@@ -3491,6 +3562,9 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
     for (const r of state.store.rounds) state.seen.add(r.id);
     hookWebSocket();
     hookFetch();
+    runner.mode = modeFromHidden(document.hidden);
+    document.addEventListener('visibilitychange', applyRunnerMode);
+    void requestWakeLock();
 
     const attach = () => {
       ensureUI();
@@ -3527,6 +3601,9 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
       betSize,
       betPlan,
       nextCooldown,
+      modeFromHidden,
+      boardWaitReady,
+      retryDue,
       dayKey,
       rollDaily,
       applyDaily,

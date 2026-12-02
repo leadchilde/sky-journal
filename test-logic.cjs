@@ -15,6 +15,9 @@ const {
   betSize,
   betPlan,
   nextCooldown,
+  modeFromHidden,
+  boardWaitReady,
+  retryDue,
   dayKey,
   rollDaily,
   applyDaily,
@@ -403,6 +406,35 @@ ok('参数归一化：越界值被钳制，不产生负资金', () => {
   assert.equal(btDefaults().minBet, 100);
   const all = playthrough(many(12, 2), { startBank: 1000, bet: 100, target: 1.2, maxRounds: 0 });
   assert.equal(all.rows.length, 12);
+});
+
+console.log('后台模式：模式判定 / 帧驱动登机等待 / 帧驱动重试');
+
+ok('后台模式判定：hidden=true → 后台，false/undefined → 前台', () => {
+  assert.equal(modeFromHidden(true), 'background');
+  assert.equal(modeFromHidden(false), 'foreground');
+  assert.equal(modeFromHidden(undefined), 'foreground');
+});
+
+ok('帧驱动登机：进入可登机阶段满 2000ms 才允许点（1999ms 不行）', () => {
+  const t = 1000000;
+  assert.equal(boardWaitReady(t, t + 1999), false);
+  assert.equal(boardWaitReady(t, t + 2000), true);
+  assert.equal(boardWaitReady(t, t + 2500), true);
+  // 没记录过进入时间 → 不允许点
+  assert.equal(boardWaitReady(0, t + 5000), false);
+  assert.equal(boardWaitReady(undefined, t + 5000), false);
+  // 自定义等待时长
+  assert.equal(boardWaitReady(t, t + 600, 500), true);
+});
+
+ok('帧驱动重试：没排定就允许，未来时间不允许，到点/过点允许', () => {
+  const now = 500000;
+  assert.equal(retryDue(0, now), true);
+  assert.equal(retryDue(undefined, now), true);
+  assert.equal(retryDue(now + 1, now), false);
+  assert.equal(retryDue(now, now), true);
+  assert.equal(retryDue(now - 1, now), true);
 });
 
 console.log('回测风控：冷却 / 单日上限 / 会话时长 / 无时间戳降级');
