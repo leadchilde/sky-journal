@@ -1,0 +1,6 @@
+node_modules/
+tests/artifacts/
+tests/screenshots/
+devtest/shots/
+*.log
+.DS_Store

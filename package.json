@@ -1,0 +1,15 @@
+{
+  "name": "sky-journal",
+  "private": true,
+  "version": "1.3.0",
+  "description": "Tampermonkey userscript for recording and offline replaying skydiving rounds (local only).",
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "playwright": "^1.65.2"
+  },
+  "license": "MIT",
+  "scripts": {
+    "test": "node test-logic.cjs",
+    "test:e2e": "playwright test"
+  }
+}

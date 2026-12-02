@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh">
+  <head>
+    <meta charset="utf-8" />
+    <title>sky-journal 策略自测</title>
+    <style>
+      body { margin: 0; background: #141414; color: #cfc4b2; font: 13px/1.6 -apple-system, "PingFang SC", sans-serif; }
+      .page { max-width: 680px; padding: 28px; }
+      h1 { font-size: 18px; color: #f0d9a8; }
+      code { color: #d6b26a; }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <h1>策略自测页</h1>
+      <p>这个页面只做两件事：往本机 <code>localStorage</code> 写一批确定性样例班次，然后加载 <code>sky-journal.user.js</code>；假 WebSocket 只接受自测脚本手动推的状态。</p>
+      <p>不连 casino 站点、不发请求。打开后看右下角面板 →「策略」：上面是执行器参数，下面是回放回测。</p>
+      <p>重新载入本页会重置样例数据；回放参数存在 <code>dsh.sky-journal.backtest.v1</code>，也会被重置。</p>
+    </div>
+    <script>
+      (function () {
+        // 测试钩子：让脚本以为当前是 /sky 路由（否则面板会按非航班页隐藏）
+        window.__skyForceRoute = 'sky';
+        var rounds = [];
+        var seed = 20261202;
+        function rnd() {
+          seed = (seed * 1103515245 + 12345) % 2147483648;
+          return (seed + 1) / 2147483649;
+        }
+        var now = Date.now();
+        var qs = new URLSearchParams(location.search);
+        var count = Math.max(0, parseInt(qs.get('n'), 10) || 80);
+        var withPlayers = qs.get('players') === '1';
+        var names = ['阿甲', '阿乙', '阿丙', '阿丁', '阿戊', '阿己', '阿庚', '阿辛'];
+        for (var i = 0; i < count; i++) {
+          var s = Math.min(50, 0.95 / rnd());
+          var exploded = s < 1;
+          var players = [];
+          if (withPlayers) {
+            var nPlayers = 6 + (i % 3);
+            for (var j = 0; j < nPlayers; j++) {
+              var bet = 100 * (1 + (j % 5));
+              var deploy = 1.0 + ((i * 7 + j * 3) % 20) / 10;
+              var won = !exploded && deploy <= s;
+              var payout = won ? Math.floor(bet * deploy * (0.965 / 0.95)) : 0;
+              players.push({
+                id: 'p' + j,
+                name: names[j % names.length],
+                avatar: null,
+                bet: bet,
+                currency: 'tokens',
+                deploy: deploy,
+                status: won ? 'landed' : 'crashed',
+                won: won,
+                payout: payout,
+                net: payout - bet,
+              });
+            }
+          }
+          rounds.push({
+            id: 'h' + i,
+            n: 90000 + i,
+            at: now - (80 - i) * 60000,
+            safe: exploded ? null : s,
+            exploded: exploded,
+            impact: null,
+            players: players,
+          });
+        }
+        localStorage.setItem('dsh.sky-journal.v1', JSON.stringify({ v: 1, rounds: rounds }));
+        localStorage.removeItem('dsh.sky-journal.backtest.v1');
+        localStorage.removeItem('dsh.sky-journal.strategy.v1');
+        localStorage.removeItem('dsh.sky-journal.risk.v1');
+        localStorage.removeItem('dsh.sky-journal.daily.v1');
+
+        // 假 WebSocket：不连站点，由自测脚本手动推 skydiving 状态
+        var wsListeners = [];
+        function FakeWebSocket() {}
+        FakeWebSocket.prototype.addEventListener = function (type, fn) {
+          if (type === 'message') wsListeners.push(fn);
+        };
+        FakeWebSocket.prototype.removeEventListener = function (type, fn) {
+          var i = wsListeners.indexOf(fn);
+          if (i >= 0) wsListeners.splice(i, 1);
+        };
+        FakeWebSocket.prototype.send = function () {};
+        FakeWebSocket.prototype.close = function () {};
+        window.WebSocket = FakeWebSocket;
+        window.__pushSky = function (state) {
+          var data = '42["skydiving:update",' + JSON.stringify(state) + ']';
+          wsListeners.slice().forEach(function (fn) {
+            try {
+              fn({ data: data });
+            } catch (e) {}
+          });
+        };
+        window.__connectFakeSky = function () {
+          new WebSocket('wss://fake.local');
+          return true;
+        };
+
+        // 可选：假站点布局，给「停靠」模式自测用（?dock=1）
+        if (new URLSearchParams(location.search).get('dock') === '1') {
+          var hall = document.createElement('div');
+          hall.className = 'hall-body';
+          hall.style.cssText =
+            'position:fixed;left:320px;top:60px;width:800px;height:700px;background:#1b1b1b;border:1px solid #333;';
+          var layout = document.createElement('div');
+          layout.className = 'sky-game-layout';
+          layout.style.cssText = 'width:100%;height:100%;';
+          hall.appendChild(layout);
+          document.body.appendChild(hall);
+        }
+
+        var s = document.createElement('script');
+        s.src = '../sky-journal.user.js';
+        document.body.appendChild(s);
+      })();
+    </script>
+  </body>
+</html>
