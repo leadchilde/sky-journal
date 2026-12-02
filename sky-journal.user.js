@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         跳伞航班记录仪
 // @namespace    dsh.local/sky-journal
-// @version      1.3.0
-// @description  记录每一班「极限跳伞」：安全线、押注、开伞倍数、赔付与盈亏；策略执行器支持固定/百分比/连亏阶梯注额与风控；概览图可调窗口并悬停看数值；可离线回放并估算打爆概率。数据只存在本机。
+// @version      1.4.0
+// @description  记录每一班「极限跳伞」：安全线、押注、开伞倍数、赔付与盈亏；策略执行器支持固定/百分比/连亏阶梯注额与风控；概览图可调窗口并悬停看数值；可离线回放并估算资金亏光概率。数据只存在本机。
 // @author       DSH
 // @license      MIT
 // @homepageURL  https://github.com/leadchilde/sky-journal
@@ -258,11 +258,40 @@
     maxRounds: 20,
     stopLoss: 5000,   // 累计净亏达到即停（0 = 不限）
     stopProfit: 0,    // 累计净赚达到即停（0 = 不限）
-    autoBoard: true,
-    autoDeploy: true,
+    autoBoard: true,  // 新建配置默认自动登机（仍需首次实盘确认）
+    autoDeploy: true, // 新建配置默认自动开伞
     leadMs: 0,        // 提前量：抵消点击到服务端的延迟
-    dryRun: true,
+    backtestMode: true, // 默认回测，绝不静默真下注
   };
+
+  // 影响「资金亏光概率」的参数：任意一个变了都要自动重算
+  const RUIN_CFG_KEYS = ['bet', 'target', 'maxRounds'];
+  const RUIN_RISK_KEYS = ['percent', 'startBank', 'maxBet', 'ladderAfter', 'ladderFactor'];
+
+  /** 老配置迁移：dryRun=true → 回测模式 + 实盘子开关关闭，绝不静默变真下注 */
+  function migrateStrategyCfg(saved) {
+    const s = saved && typeof saved === 'object' ? saved : {};
+    const hasMode = Object.prototype.hasOwnProperty.call(s, 'backtestMode');
+    const out = {
+      bet: Math.max(1, Math.floor(Number(s.bet) || STRAT_DEFAULTS.bet)),
+      target: Math.min(MAX_MULT, Math.max(1, Number(s.target) || STRAT_DEFAULTS.target)),
+      maxRounds: Math.max(1, Math.floor(Number(s.maxRounds) || STRAT_DEFAULTS.maxRounds)),
+      stopLoss: Math.max(0, Math.floor(Number(s.stopLoss) || 0)),
+      stopProfit: Math.max(0, Math.floor(Number(s.stopProfit) || 0)),
+      // 老配置没存过这两个字段 = 当时默认关闭，保持关闭；新配置不走这里（用 STRAT_DEFAULTS）
+      autoBoard: typeof s.autoBoard === 'boolean' ? s.autoBoard : false,
+      autoDeploy: typeof s.autoDeploy === 'boolean' ? s.autoDeploy : false,
+      leadMs: Math.max(0, Math.min(1000, Math.floor(Number(s.leadMs) || 0))),
+      backtestMode: hasMode ? s.backtestMode !== false : s.dryRun !== false,
+    };
+    if (!hasMode && s.dryRun === true) {
+      out.autoBoard = false;
+      out.autoDeploy = false;
+    }
+    // 回测模式不再强制清空子开关：老配置保留原值，新配置保留默认值；
+    // 真下注仍由 startRunner 的首次确认把关
+    return out;
+  }
 
   const runner = {
     running: false,
@@ -277,7 +306,12 @@
     seenRounds: 0,
     startedAt: 0,
     daily: { date: '', net: 0 },
+    blockNotice: '',
+    sessionId: 0,
+    liveConfirmed: false,
     ruinEst: null,
+    ruinTimer: 0,
+    ruinPending: false,
     log: [],
     stopReason: '',
     lastActionAt: 0,
@@ -288,7 +322,7 @@
       const raw = localStorage.getItem(STRAT_KEY);
       if (!raw) return;
       const cfg = JSON.parse(raw);
-      if (cfg && typeof cfg === 'object') runner.cfg = { ...STRAT_DEFAULTS, ...cfg };
+      if (cfg && typeof cfg === 'object') runner.cfg = migrateStrategyCfg(cfg);
     } catch {
       /* ignore */
     }
@@ -296,7 +330,7 @@
 
   function saveStrategy() {
     try {
-      localStorage.setItem(STRAT_KEY, JSON.stringify(runner.cfg));
+      localStorage.setItem(STRAT_KEY, JSON.stringify({ ...runner.cfg, dryRun: !!runner.cfg.backtestMode }));
     } catch {
       /* ignore */
     }
@@ -352,8 +386,21 @@
     return Math.max(0, Math.floor(Number(runner.risk.startBank) || 0) + runner.stats.net);
   }
 
+  /**
+   * 执行器 + 资金亏光概率共用的「当前配置」。
+   * 基础注额只有一处真值：界面上那个输入框（runner.cfg.bet）；
+   * runner.risk 里同名字段是历史遗留，这里统一覆盖掉，避免界面改了值、执行器还用旧值。
+   */
+  function liveRiskCfg() {
+    return normalizeRiskCfg({ ...runner.risk, bet: runner.cfg.bet });
+  }
+
+  function runnerBetPlan() {
+    return betPlan(liveRiskCfg(), { bank: runnerBank(), lossStreak: runner.lossStreak });
+  }
+
   function runnerBet() {
-    return betSize(runner.risk, { bank: runnerBank(), lossStreak: runner.lossStreak });
+    return runnerBetPlan().bet;
   }
 
   function betModeLabel(mode) {
@@ -370,11 +417,68 @@
     return Array.prototype.slice.call(document.querySelectorAll('button'));
   }
 
+  function boardButtonEl() {
+    return siteButtons().find((b) => (b.textContent || '').trim().indexOf('登机') === 0);
+  }
+
+  /** 站点的禁用态有三种写法：disabled 属性 / aria-disabled / 样式类 */
+  function isDisabledEl(b) {
+    if (!b) return false;
+    if (b.disabled === true) return true;
+    if (b.getAttribute && b.getAttribute('aria-disabled') === 'true') return true;
+    return /(^|\s|-)disabled(\s|$)/i.test(String(b.className || ''));
+  }
+
+  /** 站点在按钮/押注框附近写的禁用原因，例如「须为 100 的倍数」 */
+  function siteDisabledReason(btn, input) {
+    const KEY = /须为|必须是|必须|至少|不能|无效|不足|倍数/;
+    const roots = [];
+    const push = (el) => {
+      for (let i = 0; el && i < 3; i++, el = el.parentElement) roots.push(el);
+    };
+    push(btn);
+    push(input);
+    const cands = [];
+    for (const root of roots) {
+      for (const el of [root, ...root.querySelectorAll('*')]) {
+        // 只要元素自己的文字，别把相邻按钮的「登机 / 开伞」拼进来
+        let own = '';
+        for (const n of el.childNodes) if (n.nodeType === 3) own += n.textContent;
+        own = own.replace(/\s+/g, ' ').trim();
+        if (own && own.length <= 40 && KEY.test(own)) cands.push(own);
+      }
+    }
+    if (!cands.length) return '';
+    cands.sort((a, b) => a.length - b.length);
+    return cands[0];
+  }
+
+  /** 三种状态：missing 找不到 / disabled 在但被禁用 / ready 可点 */
+  function boardButtonState() {
+    const btn = boardButtonEl();
+    if (!btn) return { state: 'missing', btn: null, reason: '' };
+    if (isDisabledEl(btn)) return { state: 'disabled', btn, reason: siteDisabledReason(btn, findBetInput()) };
+    return { state: 'ready', btn, reason: '' };
+  }
+
   function findBoardButton() {
-    return siteButtons().find((b) => {
-      const t = (b.textContent || '').trim();
-      return t.indexOf('登机') === 0 && !b.disabled;
-    });
+    const s = boardButtonState();
+    return s.state === 'ready' ? s.btn : undefined;
+  }
+
+  /** 站点可能把注额格式化成 "1,000"，读值时去掉分隔符 */
+  function readBetValue(input) {
+    if (!input) return NaN;
+    return Number(String(input.value == null ? '' : input.value).replace(/[,\s]/g, ''));
+  }
+
+  /** 写注额并回读校验：站点会 format / clamp，写一次不生效就再写一次 */
+  function writeBetValue(input, bet) {
+    if (!input) return { ok: false, actual: NaN };
+    if (readBetValue(input) !== bet) setNativeValue(input, bet);
+    if (readBetValue(input) !== bet) setNativeValue(input, bet);
+    const actual = readBetValue(input);
+    return { ok: actual === bet, actual };
   }
 
   function findDeployButton() {
@@ -423,6 +527,8 @@
 
   /* ---- 每个状态更新调用一次 ---- */
   const GROWTH = 1.13; // 每秒 +13%，和站点一致
+  const BOARD_WAIT_MS = 2000; // 进入可登机阶段后固定等 2s 再点登机
+  const RETRY_MS = 500; // 找不到按钮时的重试间隔
 
   function roundState(rid, n) {
     let r = runner.rounds.get(rid);
@@ -462,13 +568,16 @@
     if (!rid) return;
     const r = roundState(rid, state.roundNumber);
 
-    // 记录倍数样本：用本地时钟做外推，抵消 socket 帧间隔
-    if (state.phase === 'falling' && Number.isFinite(Number(state.currentMultiplier))) {
+    // 记录倍数样本：只在真实状态帧更新，定时器只拿它做外推
+    //（如果在 40ms 定时器里也重写样本，时间差会被不断清零，倍数永远停在最后一帧）
+    if (!fromTimer && state.phase === 'falling' && Number.isFinite(Number(state.currentMultiplier))) {
       runner.sample = { m: Number(state.currentMultiplier), t: now() };
     }
 
     if (fromTimer) {
       maybeDeploy(state, r);
+      // 登机重试不该依赖下一帧：按钮被禁用/还没出现时，定时器里也要能自己重试
+      maybeBoard(state, r);
       return;
     }
 
@@ -508,7 +617,7 @@
             won ? 'up' : 'dn'
           );
           // 实测开伞点与目标的偏差 → 换算成毫秒，提示把提前量调到多少
-          if (!cfg.dryRun && cfg.target > 1) {
+          if (cfg.target > 1) {
             const driftMs = (Math.log(depth / cfg.target) / Math.log(GROWTH)) * 1000;
             // 只把 80–600ms 视为延迟抖动；更大偏差通常是手动开伞/没点中，不该拿来调参
             if (Math.abs(driftMs) > 80 && Math.abs(driftMs) < 600) {
@@ -526,6 +635,7 @@
         runner.stats.net += net;
         if (won) runner.stats.wins++;
         runner.lossStreak = won ? 0 : runner.lossStreak + 1;
+        // live 执行器才会走到这里；回测不会启动执行器
         addDailyNet(net);
         runner.seenRounds++;
       } else if (!wasCooling) {
@@ -549,59 +659,124 @@
       return;
     }
 
-    // 登机：冷却期不自动登机
-    if (state.phase === 'betting' && cfg.autoBoard && !r.boarded && !r.boarding && runner.cooldownLeft === 0) {
-      if (boardedInDom(state)) {
-        r.boarded = true;
-      } else {
-        const left = (Number(state.phaseEndsAt) || 0) - (Number(state.serverNow) || Date.now());
-        if (left > 1500) {
-          const bet = runnerBet();
-          if (runnerBank() < bet) {
-            stopRunner(`预算不足：余额 ${fmtInt(runnerBank())} < 单注 ${fmtInt(bet)}`);
-            return;
-          }
-          if (cfg.dryRun) {
-            r.boarded = true;
-            r.bet = bet;
-            stratLog(`#${r.n} 试运行：假设押 ${fmtInt(bet)}`, 'n');
-          } else {
-            const btn = findBoardButton();
-            const input = findBetInput();
-            if (btn && input) {
-              r.boarding = true; // 立刻上锁，挡住这 60ms 内的重复帧
-              setNativeValue(input, bet);
-              setTimeout(() => {
-                try {
-                  const b2 = findBoardButton();
-                  if (b2) {
-                    b2.click();
-                    r.boarded = true;
-                    r.bet = bet;
-                    stratLog(`#${r.n} 登机 ${fmtInt(bet)}`, 'n');
-                  } else if (boardedInDom(state)) {
-                    r.boarded = true;
-                    r.bet = bet;
-                    stratLog(`#${r.n} 已登机（页面状态确认）`, 'n');
-                  } else {
-                    r.boarding = false;
-                    stratLog(`#${r.n} 没找到登机按钮`, 'dn');
-                  }
-                } finally {
-                  scheduleRender(true);
-                }
-              }, 60);
-            } else {
-              stratLog(`#${r.n} 找不到押注框/登机按钮`, 'dn');
-            }
-          }
-        }
-      }
-    }
+    maybeBoard(state, r);
 
     // 手动登机也算
     if (!r.boarded && state.phase !== 'betting' && myPlayer(state)) r.boarded = true;
     maybeDeploy(state, r);
+  }
+
+  /** 自动登机：socket 帧和 40ms 定时器都会调，找不到/被禁用时能自己按间隔重试 */
+  function maybeBoard(state, r) {
+    if (state.phase !== 'betting') return;
+    if (!runner.cfg.autoBoard || r.boarded || r.boarding || runner.cooldownLeft > 0) return;
+    if (r.boardRetryAt && Date.now() < r.boardRetryAt) return;
+    if (boardedInDom(state)) {
+      r.boarded = true;
+      return;
+    }
+    const left = (Number(state.phaseEndsAt) || 0) - (Number(state.serverNow) || Date.now());
+        if (left > BOARD_WAIT_MS) {
+          const plan = runnerBetPlan();
+          const bet = plan.bet;
+          if (runnerBank() < bet) {
+            stopRunner(`预算不足：余额 ${fmtInt(runnerBank())} < 单注 ${fmtInt(bet)}`);
+            return;
+          }
+          const input = findBetInput();
+          if (!input) {
+            r.boardRetryAt = Date.now() + RETRY_MS;
+            stratLog(`#${r.n} 找不到押注框，${RETRY_MS}ms 后重试`, 'dn');
+            return;
+          }
+          // 先看按钮状态，再写值：站点是因为「注额不合法」才禁用的，要把它自己的原因记下来
+          const bs = boardButtonState();
+          if (bs.state === 'missing') {
+            r.boardRetryAt = Date.now() + RETRY_MS;
+            stratLog(`#${r.n} 找不到登机按钮，${RETRY_MS}ms 后重试`, 'dn');
+            return;
+          }
+          const wrote = writeBetValue(input, bet);
+          if (bs.state === 'disabled') {
+            // 把对齐后的注额写进去（站点会自己解除禁用），同时别把「禁用」误报成「找不到」
+            r.boardRetryAt = Date.now() + RETRY_MS;
+            stratLog(
+              `#${r.n} 登机按钮被禁用${bs.reason ? `：${bs.reason}` : ''}（注额 ${fmtInt(bet)}${
+                wrote.ok ? '，已写入押注框' : ''
+              }），${RETRY_MS}ms 后重试`,
+              'dn'
+            );
+            return;
+          }
+          if (!wrote.ok) {
+            r.boardRetryAt = Date.now() + RETRY_MS;
+            stratLog(
+              `#${r.n} 押注框写不进 ${fmtInt(bet)}（站点显示 ${fmtInt(wrote.actual)}），${RETRY_MS}ms 后重试`,
+              'dn'
+            );
+            return;
+          }
+          r.boarding = true; // 2s 等待 + 点击期间挡住重复帧
+          const sid = runner.sessionId;
+          setTimeout(() => {
+            try {
+              if (!runner.running || sid !== runner.sessionId || r.done) return;
+              // 点击前再校验一次：值可能被站点 format / clamp，按钮也可能刚被禁用
+              const bs2 = boardButtonState();
+              const input2 = findBetInput() || input;
+              if (readBetValue(input2) !== bet) {
+                const fix = writeBetValue(input2, bet);
+                if (!fix.ok) {
+                  r.boarding = false;
+                  r.boardRetryAt = Date.now() + RETRY_MS;
+                  stratLog(
+                    `#${r.n} 点击前押注框变成 ${fmtInt(fix.actual)}（目标 ${fmtInt(bet)}），${RETRY_MS}ms 后重试`,
+                    'dn'
+                  );
+                  return;
+                }
+              }
+              if (bs2.state === 'disabled') {
+                r.boarding = false;
+                r.boardRetryAt = Date.now() + RETRY_MS;
+                stratLog(
+                  `#${r.n} 登机按钮被禁用${bs2.reason ? `：${bs2.reason}` : ''}，${RETRY_MS}ms 后重试`,
+                  'dn'
+                );
+                return;
+              }
+              const b2 = bs2.state === 'ready' ? bs2.btn : null;
+              if (b2) {
+                b2.click();
+                r.boarded = true;
+                r.bet = bet;
+                r.boardedAt = Date.now();
+                stratLog(
+                  `#${r.n} 实际下注 ${fmtInt(bet)}${
+                    plan.aligned ? `（已按 100 对齐，原算 ${fmtInt(plan.raw)}）` : ''
+                  }`,
+                  'n'
+                );
+                // 点击后等待并确认一次；不重复点同一个按钮
+                setTimeout(() => {
+                  if (!runner.running || sid !== runner.sessionId || r.done) return;
+                  if (!boardedInDom(state)) stratLog(`#${r.n} 登机点击已发出，等状态确认`, 'n');
+                }, 500);
+              } else if (boardedInDom(state)) {
+                r.boarded = true;
+                r.bet = bet;
+                stratLog(`#${r.n} 已登机（页面状态确认）`, 'n');
+              } else {
+                r.boarding = false;
+                r.boardRetryAt = Date.now() + RETRY_MS;
+                stratLog(`#${r.n} 登机按钮还没出现，${RETRY_MS}ms 后重试`, 'dn');
+              }
+            } finally {
+              scheduleRender(true);
+            }
+          }, BOARD_WAIT_MS);
+    }
+
   }
 
   function maybeDeploy(state, r) {
@@ -609,6 +784,7 @@
     if (!cfg.autoDeploy || r.deployed || r.done) return;
     if (state.phase !== 'falling') return;
     if (!r.boarded) return;
+    if (r.deployRetryAt && Date.now() < r.deployRetryAt) return;
 
     const predicted = predictedMultiplier(state);
     if (predicted === null) return;
@@ -617,26 +793,28 @@
     const threshold = cfg.target * Math.pow(GROWTH, -lead / 1000);
     if (predicted < threshold) return;
 
-    if (cfg.dryRun) {
-      r.deployed = true;
-      r.depth = predicted;
-      stratLog(`#${r.n} 试运行：在 ×${predicted.toFixed(2)} 开伞`, 'n');
-      scheduleRender(true);
-      return;
-    }
-
     const btn = findDeployButton();
     if (!btn) {
+      r.deployRetryAt = Date.now() + RETRY_MS;
       if (!r.warned) {
         r.warned = true;
-        stratLog(`#${r.n} 开伞按钮还没出现，继续等`, 'n');
+        stratLog(`#${r.n} 开伞按钮还没出现，${RETRY_MS}ms 后重试`, 'n');
       }
       return;
     }
     btn.click();
     r.deployed = true;
     r.depth = predicted;
+    r.deployedAt = Date.now();
     stratLog(`#${r.n} 开伞 ×${predicted.toFixed(2)}（目标 ×${cfg.target}）`, 'n');
+    // 点击后等一拍确认状态；无论确认与否都不重复点
+    const sid = runner.sessionId;
+    setTimeout(() => {
+      if (!runner.running || sid !== runner.sessionId || r.done) return;
+      if (state.current && state.current.phase === 'falling' && findDeployButton()) {
+        stratLog(`#${r.n} 开伞点击已发出，等结算确认`, 'n');
+      }
+    }, 500);
     scheduleRender(true);
   }
 
@@ -652,42 +830,42 @@
       return stopRunner(`会话超时 ${runner.risk.sessionMinutes} 分钟`);
   }
 
+  /** 被风控拒绝启动：不进入 running，给出显式提示（不是静默点不动） */
+  function blockStart(reason) {
+    runner.running = false;
+    runner.blockNotice = reason;
+    stratLog(`无法开始：${reason}`, 'dn');
+    scheduleRender(true);
+  }
+
   function startRunner() {
-    const rk = normalizeRiskCfg(runner.risk);
+    if (runner.cfg.backtestMode) return blockStart('回测模式不会启动实盘执行器，请先取消「回测模式」');
+    const rk = liveRiskCfg();
+    runner.blockNotice = '';
     runner.daily = rollDaily(runner.daily, Date.now());
     saveDaily();
 
-    // 阶梯：没设上限 / 没算过破产概率，一律不许跑
+    // 阶梯：没设单注上限是真错误，直接拦；概率没算完就在启动前自动补算一次，不拦启动
     const blocked = ladderBlocked(rk);
-    if (blocked) {
-      runner.stopReason = blocked;
-      stratLog(`无法开始：${blocked}`, 'dn');
-      scheduleRender(true);
-      return;
-    }
-    if (rk.betMode === 'ladder') {
-      const est = runner.ruinEst;
-      if (!est || est.sig !== ruinSig()) {
-        runner.stopReason = '阶梯参数还没算破产概率';
-        stratLog('无法开始：先点「算破产概率」，看到打爆概率才允许跑阶梯', 'dn');
-        scheduleRender(true);
-        return;
-      }
-      const h = est.result.historical;
-      const t = est.result.theory;
-      stratLog(
-        `阶梯破产概率（${est.result.sims} 次 × ${est.result.horizon} 班）：历史 ${h ? pct(h.prob) : '—'} / 理论 ${pct(t.prob)}`,
-        'n'
+    if (blocked) return blockStart(blocked);
+    if (rk.betMode === 'ladder' && !ruinFresh()) computeRuin({ auto: true });
+    if (dailyLimitHit(rk, runner.daily.net)) {
+      return blockStart(
+        `今日已亏 ${signed(runner.daily.net)}，达到单日上限 ${fmtInt(runner.risk.dailyLossLimit)}，拒绝启动（明日自动重置）`
       );
     }
-    if (dailyLimitHit(rk, runner.daily.net)) {
-      runner.stopReason = `今日已亏 ${signed(runner.daily.net)}，达到单日上限`;
-      stratLog(`无法开始：${runner.stopReason}`, 'dn');
-      scheduleRender(true);
-      return;
+
+    if (!runner.liveConfirmed) {
+      const ok =
+        typeof window !== 'undefined' && typeof window.confirm === 'function'
+          ? window.confirm('实盘模式：这是真实下注。脚本会替你点站点「登机 / 开伞」，可能造成资金损失。确认继续？')
+          : false;
+      if (!ok) return blockStart('已取消真实下注确认');
+      runner.liveConfirmed = true;
     }
 
     runner.running = true;
+    runner.sessionId++;
     runner.stopReason = '';
     runner.rounds = new Map();
     runner.sample = null;
@@ -701,7 +879,16 @@
     stratLog(
       `开始运行 · ${betModeLabel(rk.betMode)} · 预算 ${fmtInt(rk.startBank)} · 目标 ×${runner.cfg.target} · 最多 ${runner.cfg.maxRounds} 班`
     );
-    if (runner.cfg.dryRun) stratLog('试运行模式：不会真的押注', 'n');
+    if (rk.betMode === 'ladder' && runner.ruinEst) {
+      const est = runner.ruinEst;
+      const h = est.result.historical;
+      const t = est.result.theory;
+      stratLog(
+        `阶梯资金亏光概率（${est.result.sims} 次 × ${est.result.horizon} 班）：历史 ${h ? pct(h.prob) : '—'} / 理论 ${pct(t.prob)}`,
+        'n'
+      );
+    }
+    if (!runner.cfg.autoBoard && !runner.cfg.autoDeploy) stratLog('自动登机/开伞都关着：本次不会点任何站点按钮', 'n');
     if (runner.timer) clearInterval(runner.timer);
     // 40ms 快循环：不等 socket 帧，用本地时钟外推倍数来抓开伞时机
     runner.timer = setInterval(() => {
@@ -719,15 +906,73 @@
     scheduleRender(true);
   }
 
+  /** 站点上可点击的登机 / 开伞按钮位置 */
+  function siteControlRects() {
+    const seen = new Set();
+    const out = [];
+    const add = (el) => {
+      if (!el || seen.has(el)) return;
+      seen.add(el);
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) out.push(r);
+    };
+    add(findBoardButton());
+    add(findDeployButton());
+    for (const b of siteButtons()) {
+      const t = (b.textContent || '').trim();
+      if (t.indexOf('登机') === 0) add(b);
+    }
+    return out;
+  }
+
+  function rectHit(a, b) {
+    return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+  }
+
+  /**
+   * 浮窗面板如果盖住站点「登机 / 开伞」按钮，手动点击会被面板吃掉
+   *（脚本的 .click() 不受遮挡，所以自动跑正常、手动点不了）。
+   * 把面板抬到按钮上方，保持可见和可操作；实在放不下就收起到小圆钮。
+   */
+  function avoidSiteControls() {
+    if (state.docked || state.collapsed) return false;
+    const core = CORE.right;
+    if (!core) return false;
+    const pr = core.panel.getBoundingClientRect();
+    if (!pr.width || !pr.height) return false;
+    const hits = siteControlRects().filter((r) => rectHit(pr, r));
+    if (!hits.length) return false;
+    const top = Math.min(...hits.map((r) => r.top));
+    const bottomPx = Math.max(18, Math.round(window.innerHeight - top + 8));
+    const maxH = Math.round(window.innerHeight - bottomPx - 18);
+    if (maxH < 220) {
+      state.collapsed = true;
+      core.fab.textContent = runner.stopReason ? '✈ 已停止 · 展开' : '✈ 航班记录';
+      return true;
+    }
+    state.floatAvoid = { bottom: bottomPx, maxH };
+    core.panel.style.position = '';
+    core.panel.style.left = '';
+    core.panel.style.top = '';
+    core.panel.style.right = '';
+    core.panel.style.bottom = '';
+    core.wrap.style.top = 'auto';
+    core.wrap.style.bottom = `${bottomPx}px`;
+    core.panel.style.maxHeight = `${maxH}px`;
+    return true;
+  }
+
   function stopRunner(reason) {
     if (!runner.running) return;
     runner.running = false;
+    runner.sessionId++; // 让上一会话还在途的 60ms 登机回调失效
     if (runner.timer) {
       clearInterval(runner.timer);
       runner.timer = 0;
     }
     runner.stopReason = reason || '手动停止';
     stratLog(`停止：${runner.stopReason}`, 'dn');
+    if (avoidSiteControls()) stratLog('面板已上移，避免挡住站点按钮（可手动拖回）', 'n');
     scheduleRender(true);
   }
 
@@ -735,7 +980,6 @@
    * 回放回测：拿已记录的班次离线重放任意参数，不产生任何真实操作
    * 纯函数，只读传入的 rounds；不点站点按钮、不发请求、不写 localStorage
    * ------------------------------------------------------------------ */
-  const BT_KEY = 'dsh.sky-journal.backtest.v1';
   const RISK_KEY = 'dsh.sky-journal.risk.v1'; // 注额模型 + 风控（新配置只写这个键）
   const DAILY_KEY = 'dsh.sky-journal.daily.v1'; // 当日累计净额（跨会话）
 
@@ -807,7 +1051,19 @@
       maxRounds: Math.max(0, Math.floor(asNum(src.maxRounds, 100))), // 0 = 不限
       stopLoss: asNonNeg(src.stopLoss),
       stopProfit: asNonNeg(src.stopProfit),
+      // 风控是策略的一部分：回测和实盘同一套规则
+      cooldownAfter: asNonNeg(src.cooldownAfter),
+      cooldownRounds: asNonNeg(src.cooldownRounds),
+      dailyLossLimit: asNonNeg(src.dailyLossLimit),
+      sessionMinutes: asNonNeg(src.sessionMinutes),
     };
+  }
+
+  /** 纪元毫秒 → 本地日历日 key（和 dayKey 同口径） */
+  function localDayKey(ts) {
+    const d = new Date(ts);
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
   }
 
   function normalizeRiskCfg(cfg) {
@@ -827,7 +1083,19 @@
    * ctx: { bank, lossStreak }
    * 阶梯：连亏 N 班起，每多连亏 1 班再 ×factor；赢一次 lossStreak 归零即回落。
    */
-  function betSize(cfg, ctx) {
+  const BET_LOT = 100; // 站点只收 100 的倍数：非整百会直接把「登机」按钮置灰
+
+  /** 纯函数：把注额对齐到整百，最小 100（向下取整，绝不超过原值） */
+  function alignBet(x) {
+    const n = Math.floor(asNum(x, 0) / BET_LOT) * BET_LOT;
+    return Math.max(BET_LOT, n);
+  }
+
+  /**
+   * 纯函数：算出「原始注额」和「实际下注」。raw 是模型原值，bet 是对齐后的值；
+   * aligned=true 表示发生过整百对齐（150 → 100），日志只在此时提示一句。
+   */
+  function betPlan(cfg, ctx) {
     const d = betDefaults();
     const c = cfg && typeof cfg === 'object' ? { ...d, ...cfg } : d;
     const bank = Math.max(0, Math.floor(asNum(ctx && ctx.bank, 0)));
@@ -846,9 +1114,18 @@
     } else {
       bet = Math.max(1, Math.floor(asNum(c.bet, 1)));
     }
+    const raw = Math.max(1, Math.floor(bet));
     if (bet < minBet) bet = minBet;
-    if (maxBet > 0 && bet > maxBet) bet = maxBet;
-    return Math.max(1, Math.floor(bet));
+    const beforeLot = bet;
+    bet = alignBet(bet);
+    const aligned = bet !== beforeLot;
+    // 上限也按整百向下取；这样既守上限，也不会写出站点不接受的零头
+    if (maxBet > 0 && bet > maxBet) bet = alignBet(maxBet);
+    return { raw, bet, aligned };
+  }
+
+  function betSize(cfg, ctx) {
+    return betPlan(cfg, ctx).bet;
   }
 
   /** 纯函数：一班的冷却状态推进。wasCooling=该班是否处于冷却期 */
@@ -906,6 +1183,11 @@
    * cfg:   见 btDefaults()
    * 返回逐班明细 + 汇总。纯函数：不读 localStorage、不碰 DOM。
    */
+  /**
+   * 纯函数：按实盘同一套规则逐班回放。
+   * 风控：止损 / 止盈 / 最多班数 / 连输冷却 / 单日亏损上限 / 会话时长。
+   * 单日上限和会话时长依赖班次时间戳（r.at）；没有时间戳时明确降级，并用 riskNotice 说明。
+   */
   function playthrough(rounds, cfg) {
     const c = normalizeBtCfg(cfg);
     const src = Array.isArray(rounds) ? rounds : [];
@@ -916,31 +1198,94 @@
     let maxDrawdownPct = 0;
     let streak = 0;
     let maxLossStreak = 0;
+    let cooldownLeft = 0;
     let wins = 0;
     let wagered = 0;
     let returned = 0;
     let ruined = false;
     let ruinedAt = null;
     let stopReason = '';
+    let dayKeyNow = '';
+    let dayNet = 0;
+    let startedAt = null;
+    const skippedRisk = [];
+
+    // 没有时间戳的记录：单日上限 / 会话时长无法模拟，先记下来
+    const needTs = c.dailyLossLimit > 0 || c.sessionMinutes > 0;
+    if (needTs && !src.some((r) => r && Number(r.at) > 0)) {
+      if (c.dailyLossLimit > 0) skippedRisk.push('dailyLossLimit');
+      if (c.sessionMinutes > 0) skippedRisk.push('sessionMinutes');
+    }
+
+    const fmtStop = (n, text) => `第 ${n} 班${text}`;
 
     for (let i = 0; i < src.length && (c.maxRounds === 0 || rows.length < c.maxRounds); i++) {
-      const bet = betSize(c, { bank, lossStreak: streak });
-      if (bank < bet) {
-        ruined = true;
-        ruinedAt = i;
-        stopReason = `破产：余额 ${Math.floor(bank)} 不够单注 ${bet}`;
+      const r = src[i] || {};
+      const at = Number(r.at) || 0;
+      const roundNo = Number(r.n) || i + 1;
+
+      // 会话时长：首班到当前班
+      if (startedAt == null && at > 0) startedAt = at;
+      if (!skippedRisk.includes('sessionMinutes') && sessionExpired(c, startedAt, at)) {
+        stopReason = fmtStop(roundNo, `前触发会话时长上限 ${c.sessionMinutes} 分钟`);
         break;
       }
-      const r = src[i] || {};
+
+      // 单日上限：跨日归零；触线停止（与实盘 startRunner 的拦截一致）
+      if (!skippedRisk.includes('dailyLossLimit')) {
+        const k = at > 0 ? localDayKey(at) : dayKeyNow;
+        if (k !== dayKeyNow) {
+          dayKeyNow = k;
+          dayNet = 0;
+        }
+        if (dailyLimitHit(c, dayNet)) {
+          stopReason = fmtStop(roundNo, `前触发单日亏损上限 ${fmtInt(c.dailyLossLimit)}（当日净额 ${signed(dayNet)}）`);
+          break;
+        }
+      }
+
+      const cooling = cooldownLeft > 0;
       const safeNum = Number(r.safe);
       const exploded = r.exploded === true || !Number.isFinite(safeNum);
       const safe = exploded ? null : safeNum;
       const won = !exploded && safe >= c.target;
+
+      if (cooling) {
+        // 冷却班：不下注，班数照计
+        cooldownLeft = nextCooldown(c, { cooldownLeft, wasCooling: true });
+        rows.push({
+          i,
+          n: roundNo,
+          at,
+          safe,
+          exploded,
+          bet: 0,
+          won: null,
+          payout: 0,
+          net: 0,
+          bank,
+          cumNet: bank - c.startBank,
+          cooling: true,
+        });
+        if (cooldownLeft === 0 && c.maxRounds === 0) {
+          /* 不限班数时继续 */
+        }
+        continue;
+      }
+
+      const bet = betSize(c, { bank, lossStreak: streak });
+      if (bank < bet) {
+        ruined = true;
+        ruinedAt = i;
+        stopReason = fmtStop(roundNo, `资金亏光：余额 ${Math.floor(bank)} 不够单注 ${bet}`);
+        break;
+      }
       const payout = won ? payoutOf(bet, c.target) : 0;
       const net = payout - bet;
       bank += net;
       wagered += bet;
       returned += payout;
+      dayNet += net;
       if (won) {
         wins++;
         streak = 0;
@@ -956,8 +1301,8 @@
       }
       rows.push({
         i,
-        n: Number(r.n) || 0,
-        at: Number(r.at) || 0,
+        n: roundNo,
+        at,
         safe,
         exploded,
         bet,
@@ -966,26 +1311,40 @@
         net,
         bank,
         cumNet: bank - c.startBank,
+        cooling: false,
       });
+
+      // 连输冷却：和实盘一样在结算后推进
+      cooldownLeft = nextCooldown(c, { lossStreak: streak, wasCooling: false });
+
       if (c.stopLoss > 0 && bank - c.startBank <= -c.stopLoss) {
-        stopReason = `触发止损 ${c.stopLoss}`;
+        stopReason = fmtStop(roundNo, `触发止损 ${fmtInt(c.stopLoss)}`);
         break;
       }
       if (c.stopProfit > 0 && bank - c.startBank >= c.stopProfit) {
-        stopReason = `触发止盈 ${c.stopProfit}`;
+        stopReason = fmtStop(roundNo, `触发止盈 ${fmtInt(c.stopProfit)}`);
+        break;
+      }
+      if (!skippedRisk.includes('dailyLossLimit') && dailyLimitHit(c, dayNet)) {
+        stopReason = fmtStop(roundNo, `触发单日亏损上限 ${fmtInt(c.dailyLossLimit)}（当日净额 ${signed(dayNet)}）`);
         break;
       }
     }
 
     if (!stopReason && c.maxRounds > 0 && rows.length >= c.maxRounds) stopReason = `跑满 ${c.maxRounds} 班`;
     const lowSample = rows.length < 10;
+    const riskNotice = skippedRisk.length
+      ? `班次记录没有时间戳，本次回测未模拟：${skippedRisk
+          .map((k) => (k === 'dailyLossLimit' ? '单日亏损上限' : '会话时长上限'))
+          .join('、')}（其余规则已生效）`
+      : '';
     return {
       cfg: c,
       available: src.length,
       rows,
       rounds: rows.length,
       wins,
-      losses: rows.length - wins,
+      losses: rows.length - wins - rows.filter((x) => x.cooling).length,
       finalBank: bank,
       finalNet: bank - c.startBank,
       maxDrawdown,
@@ -998,73 +1357,17 @@
       ruined,
       ruinedAt,
       stopReason,
+      stopRound: stopReason && !/^跑满/.test(stopReason) ? (rows[rows.length - 1] || {}).n || null : null,
+      coolingRounds: rows.filter((x) => x.cooling).length,
+      skippedRisk,
+      riskNotice,
       sourceExhausted: !ruined && stopReason === '',
       lowSample,
       sampleWarning: lowSample ? `样本不足：本次只回放了 ${rows.length} 班（<10），结果波动很大，仅供参考` : null,
     };
   }
 
-  /** 解析导入的 JSON：既接受 {rounds:[...]}，也接受直接数组 */
-  function parseRoundsJson(text) {
-    let data;
-    try {
-      data = JSON.parse(String(text));
-    } catch {
-      return { ok: false, error: '不是合法的 JSON 文件', rounds: [], skipped: 0 };
-    }
-    const arr = Array.isArray(data) ? data : Array.isArray(data && data.rounds) ? data.rounds : null;
-    if (!arr) return { ok: false, error: 'JSON 里找不到 rounds 数组', rounds: [], skipped: 0 };
-
-    const rounds = [];
-    let skipped = 0;
-    for (const r of arr) {
-      if (!r || typeof r !== 'object') {
-        skipped++;
-        continue;
-      }
-      const id = String(r.id ?? r.roundId ?? r.roundNumber ?? '').trim();
-      if (!id) {
-        skipped++;
-        continue;
-      }
-      const rawSafe = r.safe ?? r.safeMultiplier;
-      const safeNum = rawSafe === null || rawSafe === undefined || rawSafe === '' ? NaN : Number(rawSafe);
-      // 没有安全线的一律按机毁处理（站点记录里 safe=null 就是机毁）
-      const exploded = r.exploded === true || r.planeExploded === true || !Number.isFinite(safeNum);
-      rounds.push({
-        id,
-        n: Number(r.n ?? r.roundNumber) || 0,
-        at: Number(r.at ?? r.settledAt) || 0,
-        safe: exploded ? null : safeNum,
-        exploded,
-        impact:
-          r.impact === null || r.impact === undefined || !Number.isFinite(Number(r.impact))
-            ? null
-            : Number(r.impact),
-        players: Array.isArray(r.players) ? r.players : [],
-      });
-    }
-    if (!rounds.length) return { ok: false, error: '没有一条可用班次（至少需要 id 和 safe/exploded）', rounds: [], skipped };
-    return { ok: true, error: null, rounds, skipped };
-  }
-
-  /** 合并班次：按 id 去重，新班接在后面，只留最近 cap 班 */
-  function mergeRounds(existing, incoming, cap) {
-    const limit = Math.max(1, Number(cap) || MAX_ROUNDS);
-    const out = Array.isArray(existing) ? existing.slice() : [];
-    const seen = new Set(out.map((r) => (r && r.id ? String(r.id) : '')).filter(Boolean));
-    const add = [];
-    for (const r of Array.isArray(incoming) ? incoming : []) {
-      if (!r || !r.id || seen.has(String(r.id))) continue;
-      seen.add(String(r.id));
-      add.push(r);
-    }
-    add.sort((a, b) => (Number(a.at) || 0) - (Number(b.at) || 0));
-    out.push(...add);
-    return out.length > limit ? out.slice(-limit) : out;
-  }
-
-  /** 纯函数：概览图只取最近 N 班（N 只认 30/60/120/240，默认 60） */
+  /** 纯函数：概览图取最近 N 班 */
   function chartWindow(rounds, n) {
     const arr = Array.isArray(rounds) ? rounds : [];
     const lim = CHART_WINDOWS.includes(Number(n)) ? Number(n) : 60;
@@ -1083,7 +1386,6 @@
     return arr.slice(0, lim);
   }
 
-  /** 确定性伪随机（测试可复现） */
   function mulberry32(seed) {
     let a = (Number(seed) || 1) >>> 0;
     return function () {
@@ -1096,19 +1398,24 @@
   }
 
   /**
-   * 纯函数：按某套注额配置估算「资金打爆」概率。
-   * 历史重抽：每次从已记录班次里有放回抽 horizon 班（没有记录则跳过）；
-   * 理论抽样：按站点模型 S=min(50, 0.95/U)，U~Uniform(0,1)，5% 机毁。
-   * 不考虑止损/止盈（只衡量阶梯本身的爆仓风险）。
+   * 纯函数：按某套注额配置估算「资金亏光」概率。
+   * 口径：多次抽样（历史重抽 + 理论分布），应用当前风控规则（冷却 / 单日上限 / 会话时长），
+   * 不含止损止盈；只统计亏光的样本算「平均撑到第几班」。
    */
   function ruinEstimate(rounds, cfg, opts) {
     const o = opts && typeof opts === 'object' ? opts : {};
     const sims = Math.max(1, Math.min(5000, Math.floor(asNum(o.sims, 300))));
     const seed = Math.floor(asNum(o.seed, 20261202));
+    // 口径：应用当前风控（冷却 / 单日上限 / 会话时长），只去掉止损止盈——
+    // 否则「止损」会先于资金亏光触发，把真正的亏光风险藏起来
     const c = normalizeBtCfg({ ...(cfg || {}), stopLoss: 0, stopProfit: 0 });
     const src = Array.isArray(rounds) ? rounds : [];
     const horizon = c.maxRounds > 0 ? c.maxRounds : src.length || 200;
     const runCfg = { ...c, maxRounds: horizon, stopLoss: 0, stopProfit: 0 };
+    // 抽样样本没有时间戳：单日上限 / 会话时长无法模拟，结果里注明
+    const skippedRisk = [];
+    if (c.dailyLossLimit > 0) skippedRisk.push('单日亏损上限');
+    if (c.sessionMinutes > 0) skippedRisk.push('会话时长上限');
     const rng = mulberry32(seed);
 
     const summarize = (list) => {
@@ -1151,39 +1458,12 @@
       horizon,
       historical,
       theory: summarize(theoryOut),
+      skippedRisk,
     };
   }
 
-  /* ---- 回放界面的状态（参数存 BT_KEY，结果只放内存） ---- */
-  const BT_GROUPS = ['A', 'B', 'C'];
-  const BT_COLORS = { A: '#d6b26a', B: '#7fb6d6', C: '#7fd6a0' };
-  const bt = { groups: {}, active: 'A', results: null, msg: '' };
-  for (const k of BT_GROUPS) bt.groups[k] = { ...btDefaults(), enabled: k === 'A' };
-
-  function loadBt() {
-    try {
-      const raw = localStorage.getItem(BT_KEY);
-      if (!raw) return;
-      const data = JSON.parse(raw);
-      if (data && data.groups) {
-        for (const k of BT_GROUPS) {
-          const g = data.groups[k];
-          if (g && typeof g === 'object') bt.groups[k] = { ...btDefaults(), enabled: k === 'A', ...g };
-        }
-      }
-      if (data && BT_GROUPS.includes(data.active)) bt.active = data.active;
-    } catch {
-      /* ignore */
-    }
-  }
-
-  function saveBt() {
-    try {
-      localStorage.setItem(BT_KEY, JSON.stringify({ v: 1, active: bt.active, groups: bt.groups }));
-    } catch {
-      /* ignore */
-    }
-  }
+  /* ---- 回测结果（只放内存，不写多组配置） ---- */
+  const bt = { result: null, msg: '' };
 
   /* ------------------------------------------------------------------ *
    * 存储
@@ -1313,6 +1593,7 @@
     roundsExpanded: false,
     playerSorted: false,
     dockW: { left: 0, right: 0 },
+    floatAvoid: null,
     docked: false,
     mode: 'dock',
     lastRender: 0,
@@ -1433,8 +1714,9 @@
   const TAB_RIGHT = ['players', 'rounds', 'check', 'strategy'];
 
   const CSS = `
-:host { all: initial; display: block; }
+:host { all: initial; display: block; pointer-events: none; }
 * { box-sizing: border-box; }
+.panel, .fab { pointer-events: auto; }
 .panel[hidden], .fab[hidden] { display: none !important; }
 .wrap { position: fixed; z-index: 2147483000; right: 18px; bottom: 18px; font: 12px/1.5 -apple-system, "PingFang SC", "Helvetica Neue", Arial, sans-serif; color: #ede4d3; }
 .fab { display: flex; align-items: center; gap: 6px; padding: 9px 13px; border-radius: 999px; border: 1px solid rgba(214,178,106,.55); background: rgba(28,16,18,.92); color: #f0d9a8; cursor: pointer; box-shadow: 0 6px 22px rgba(0,0,0,.45); font-size: 12px; backdrop-filter: blur(8px); }
@@ -1520,6 +1802,13 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
 .strat button:disabled { opacity: .45; cursor: not-allowed; }
 .status { margin: 9px 0 0; font-size: 11px; color: #cbb794; }
 .status .live { color: #7fd6a0; }
+.sect { display: flex; align-items: baseline; gap: 8px; margin: 11px 0 6px; padding-bottom: 3px; border-bottom: 1px solid rgba(214,178,106,.15); }
+.sect b { color: #f0d9a8; font-size: 12px; }
+.sect span { color: #8a7a63; font-size: 10px; }
+.strat-mode { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; margin-bottom: 6px; border: 1px solid rgba(214,178,106,.25); border-radius: 8px; background: rgba(214,178,106,.07); }
+.strat-mode .hint { margin: 0; flex: 1; min-width: 160px; }
+details { margin-top: 6px; }
+details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
 .morebar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; color: #8a7a63; font-size: 10px; }
 .morebar button { padding: 3px 8px; border-radius: 6px; border: 1px solid rgba(214,178,106,.3); background: rgba(255,255,255,.04); color: #d8c3a0; cursor: pointer; font-size: 10px; }
 .morebar button:hover { background: rgba(214,178,106,.16); }
@@ -1528,6 +1817,13 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
 .log li.up { color: #7fd6a0; }
 .log li.dn { color: #ef8f8f; }
 .live { color: #7fd6a0; }
+.sect { display: flex; align-items: baseline; gap: 8px; margin: 11px 0 6px; padding-bottom: 3px; border-bottom: 1px solid rgba(214,178,106,.15); }
+.sect b { color: #f0d9a8; font-size: 12px; }
+.sect span { color: #8a7a63; font-size: 10px; }
+.strat-mode { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 8px; margin-bottom: 6px; border: 1px solid rgba(214,178,106,.25); border-radius: 8px; background: rgba(214,178,106,.07); }
+.strat-mode .hint { margin: 0; flex: 1; min-width: 160px; }
+details { margin-top: 6px; }
+details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
 .morebar { display: flex; align-items: center; gap: 8px; margin: 0 0 8px; color: #8a7a63; font-size: 10px; }
 .morebar button { padding: 3px 8px; border-radius: 6px; border: 1px solid rgba(214,178,106,.3); background: rgba(255,255,255,.04); color: #d8c3a0; cursor: pointer; font-size: 10px; }
 .morebar button:hover { background: rgba(214,178,106,.16); }
@@ -1544,9 +1840,6 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
 .bt-src b { color: #e8d3ac; }
 .bt-src button { background: transparent; border: 1px solid rgba(214,178,106,.28); color: #bfa87f; border-radius: 6px; padding: 2px 6px; cursor: pointer; font-size: 10px; }
 .bt-src button:hover { background: rgba(214,178,106,.15); }
-.bt-tabs { display: flex; align-items: center; gap: 4px; margin-bottom: 8px; flex-wrap: wrap; }
-.bt-tabs button { min-width: 38px; padding: 3px 8px; border-radius: 6px; border: 1px solid rgba(214,178,106,.3); background: transparent; color: #bda98a; cursor: pointer; font-size: 11px; }
-.bt-tabs button.on { background: rgba(214,178,106,.22); color: #f0d9a8; border-color: rgba(214,178,106,.6); }
 .bt select { background: rgba(255,255,255,.05); border: 1px solid rgba(214,178,106,.28); border-radius: 7px; color: #f0e2c8; padding: 5px 7px; font-size: 12px; width: 100%; }
 .bt button.go { flex: 1; padding: 7px 10px; border-radius: 8px; border: 1px solid #d6b26a; background: linear-gradient(180deg, #b98f4e, #8a6430); color: #1d1208; font-weight: 600; cursor: pointer; font-size: 12px; }
 .bt button:disabled { opacity: .45; cursor: not-allowed; }
@@ -1559,6 +1852,7 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
 .bt-detail { max-height: 160px; overflow: auto; margin-top: 2px; }
 .bt-detail thead th { position: sticky; top: 0; }
 .bt-sum { margin-top: 2px; }
+.bt-sum th { cursor: default; }
 
 .wrap[data-side="left"] { right: auto; left: 18px; }
 `;
@@ -1728,6 +2022,17 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
           if (Number.isFinite(n)) runner.cfg[key] = n;
         }
         saveStrategy();
+        if (key === 'backtestMode') {
+          if (runner.cfg.backtestMode) {
+            runner.liveConfirmed = false;
+            runner.blockNotice = '';
+          }
+          renderNow();
+          // 切回实盘且是阶梯：后台自动算一次，不用手动点
+          if (!runner.cfg.backtestMode) scheduleRuin();
+          return;
+        }
+        if (RUIN_CFG_KEYS.indexOf(key) >= 0) scheduleRuin();
         if (runner.risk.betMode === 'ladder') refreshLadderLock();
         return;
       }
@@ -1738,18 +2043,10 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
         if (Number.isFinite(n)) {
           runner.risk[key] = n;
           saveRisk();
+          if (RUIN_RISK_KEYS.indexOf(key) >= 0) scheduleRuin();
           refreshLadderLock();
         }
         return;
-      }
-      // 回放参数：数字输入边打边存，不重渲染（保住光标）
-      if (el.dataset.btcfg && el.tagName === 'INPUT') {
-        const g = bt.groups[bt.active];
-        const n = Number(el.value);
-        if (g && Number.isFinite(n)) {
-          g[el.dataset.btcfg] = n;
-          saveBt();
-        }
       }
     });
 
@@ -1772,34 +2069,32 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
         if (el.tagName === 'SELECT') {
           runner.risk[key] = el.value;
           saveRisk();
-          if (key === 'betMode' && el.value === 'ladder') computeRuin();
-          else renderNow();
+          renderNow();
+          // 切到阶梯先重画表单，再自动排一次概率计算（300ms 防抖，显示「计算中」）
+          if (key === 'betMode') scheduleRuin();
         } else {
-          // 数字提交（失焦/回车）：刷新「是否要重算概率」的提示
-          renderNow();
+          // 数字提交（失焦/回车）：只刷新运行锁，不重建 DOM（否则会吞掉紧接着的运行点击）
+          refreshLadderLock();
         }
         return;
       }
-      // 阶梯相关的基础注额/目标/班数改了也要让运行按钮重新锁上
-      if (el.dataset.cfg && el.tagName === 'INPUT' && runner.risk.betMode === 'ladder') renderNow();
-      if (el.dataset.btcfg && el.tagName === 'SELECT') {
-        const g = bt.groups[bt.active];
-        if (g) {
-          g[el.dataset.btcfg] = el.value;
-          saveBt();
-          renderNow();
-        }
-        return;
-      }
-      if (el.dataset.btEnable) {
-        const k = el.dataset.btEnable;
-        if (bt.groups[k]) {
-          bt.groups[k].enabled = el.checked;
-          saveBt();
-          renderNow();
-        }
+      // 阶梯相关的基础注额/目标/班数改了要重算概率、刷新运行锁
+      if (el.dataset.cfg && el.tagName === 'INPUT') {
+        if (RUIN_CFG_KEYS.indexOf(el.dataset.cfg) >= 0) scheduleRuin();
+        if (runner.risk.betMode === 'ladder') refreshLadderLock();
       }
     });
+
+    // 数字输入框：滚轮经过时先失焦，别让 Chrome 用滚轮把数值改掉；页面滚动照常
+    sh.addEventListener(
+      'wheel',
+      (ev) => {
+        const el = ev.target;
+        if (!el || el.tagName !== 'INPUT' || el.type !== 'number') return;
+        if (sh.activeElement === el) el.blur();
+      },
+      { capture: true, passive: true }
+    );
 
     // 大小手柄（仅浮动模式可见）
     let rz = null;
@@ -1898,6 +2193,11 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
     saveMode();
     applyDocking();
     renderNow();
+    if (state.mode === 'float' && !runner.running) {
+      setTimeout(() => {
+        if (avoidSiteControls()) scheduleRender(true);
+      }, 60);
+    }
   }
 
   /* ---- 停靠：贴到页面正文两侧的空白里，不动站点网格 ---- */
@@ -1953,6 +2253,7 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
     wrap.style.width = `${w}px`;
     wrap.style.left = side === 'left' ? `${Math.round(m.navRight + 8)}px` : `${Math.round(m.right + 8)}px`;
     wrap.style.right = 'auto';
+    wrap.style.bottom = 'auto';
     wrap.classList.add('docked');
   }
 
@@ -2000,6 +2301,7 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
       core.wrap.style.top = '';
       core.wrap.style.left = '';
       core.wrap.style.right = '';
+      core.wrap.style.bottom = '';
       core.wrap.style.width = '';
       core.wrap.style.height = '';
     }
@@ -2194,12 +2496,12 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
       <input data-risk="${key}" type="number" min="${min}" step="${step}" max="${max}" value="${rk[key]}"></label>`;
   }
 
-  /** 破产概率对应的参数指纹：任何影响结果的参数变了都要重算 */
+  /** 资金亏光概率对应的参数指纹：任何影响结果的参数变了都要重算 */
   function ruinSig() {
-    const rk = normalizeRiskCfg(runner.risk);
+    const rk = liveRiskCfg();
     return [
       rk.betMode,
-      Math.floor(Number(runner.cfg.bet) || 0),
+      rk.bet,
       rk.percent,
       rk.startBank,
       rk.maxBet,
@@ -2218,21 +2520,52 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
   function refreshLadderLock() {
     const body = CORE.right && CORE.right.body;
     if (!body) return;
-    const isLadder = runner.risk.betMode === 'ladder';
-    const ready = !isLadder || (ruinFresh() && !ladderBlocked(normalizeRiskCfg(runner.risk)));
     const btn = body.querySelector('[data-act="strat-run"]');
+    const warn = body.querySelector('[data-run-reason]');
+    if (runner.cfg.backtestMode) {
+      // 回测不花钱，永远可点；参数问题在点击后给提示
+      if (btn) btn.disabled = false;
+      if (warn) warn.hidden = true;
+      return;
+    }
+    const blocked = ladderBlocked(liveRiskCfg());
+    const ready = !blocked;
     if (btn) btn.disabled = runner.running || !ready;
-    const warn = body.querySelector('[data-ladder-warn]');
-    if (warn) warn.hidden = !(isLadder && !ready);
+    if (warn) {
+      warn.textContent = blocked || '';
+      warn.hidden = ready;
+    }
   }
 
-  function computeRuin() {
-    const rk = normalizeRiskCfg(runner.risk);
+  /** 运行按钮的可用性只由「模式」决定：回测永远可点，帧回调/整页重建都不许改 */
+  function syncRunButtons(body) {
+    if (!body) return;
+    const btMode = !!runner.cfg.backtestMode;
+    const run = body.querySelector('[data-act="strat-run"]');
+    const stop = body.querySelector('[data-act="strat-stop"]');
+    if (run) run.disabled = btMode ? false : runner.running || !strategyLadderReady();
+    if (stop) stop.disabled = !runner.running;
+  }
+
+  function cancelRuin() {
+    if (runner.ruinTimer) {
+      clearTimeout(runner.ruinTimer);
+      runner.ruinTimer = 0;
+    }
+    runner.ruinPending = false;
+  }
+
+  /** 手动「算资金亏光概率」/ 启动前补算 / 防抖到期自动算，都走这里。auto=true 不弹整页重渲染 */
+  function computeRuin(opts) {
+    const auto = !!(opts && opts.auto);
+    cancelRuin();
+    const rk = liveRiskCfg();
     const blocked = ladderBlocked(rk);
     if (blocked) {
-      runner.stopReason = blocked;
-      stratLog(`无法计算：${blocked}`, 'dn');
-      renderNow();
+      runner.ruinEst = null;
+      if (!auto) stratLog(`无法计算：${blocked}`, 'dn');
+      updateRuinBox();
+      updateStrategyLive();
       return;
     }
     const cfg = {
@@ -2247,40 +2580,99 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
     const h = est.historical;
     const t = est.theory;
     stratLog(
-      `破产概率（${est.sims} 次 × ${est.horizon} 班）：历史 ${h ? pct(h.prob) : '—'} / 理论 ${pct(t.prob)}`,
+      `资金亏光概率（${est.sims} 次 × ${est.horizon} 班）：历史 ${h ? pct(h.prob) : '—'} / 理论 ${pct(t.prob)}`,
       'n'
     );
-    renderNow();
+    updateRuinBox();
+    updateStrategyLive();
+  }
+
+  /** 参数变了：300ms 防抖后自动重算，期间 UI 显示「正在计算」 */
+  function scheduleRuin() {
+    if (runner.cfg.backtestMode) {
+      cancelRuin();
+      return;
+    }
+    if (runner.risk.betMode !== 'ladder') {
+      cancelRuin();
+      return;
+    }
+    if (!(asNum(runner.risk.maxBet, 0) > 0)) {
+      // 没设单注上限是真错误：不排计算，框里直接写原因
+      cancelRuin();
+      updateRuinBox();
+      return;
+    }
+    if (runner.ruinTimer) clearTimeout(runner.ruinTimer);
+    runner.ruinPending = true;
+    updateRuinBox();
+    runner.ruinTimer = setTimeout(() => {
+      runner.ruinTimer = 0;
+      computeRuin({ auto: true });
+    }, 300);
+  }
+
+  function updateRuinBox() {
+    const body = CORE.right && CORE.right.body;
+    if (!body) return;
+    const box = body.querySelector('[data-ruin-box]');
+    if (box) box.innerHTML = ruinBoxHtml();
   }
 
   function ruinSideText(side, label) {
     if (!side) return `${label}：暂无历史记录`;
-    const avg = side.avgRuinRound == null ? '未打爆' : `平均第 ${side.avgRuinRound.toFixed(1)} 班`;
-    return `${label}：打爆 ${pct(side.prob)}，${avg}`;
+    const avg = side.avgRuinRound == null ? '没亏光' : `平均撑到第 ${side.avgRuinRound.toFixed(1)} 班`;
+    return `${label}：资金亏光 ${pct(side.prob)}，${avg}`;
   }
 
-  function renderRuinBox() {
-    const rk = normalizeRiskCfg(runner.risk);
+  function ruinBoxHtml() {
+    const rk = liveRiskCfg();
     const blocked = ladderBlocked(rk);
-    if (blocked) return `<div class="ruin bad"><b>${blocked}，不能运行阶梯。</b></div>`;
+    if (blocked) {
+      return `<div class="ruin bad"><b>${blocked}，阶梯不能跑。</b>
+        <span>在「单注上限」里填一个大于 0 的值。</span></div>`;
+    }
+    if (runner.ruinPending) {
+      return `<div class="ruin"><b>正在计算资金亏光概率…</b>
+        <span>参数刚改过，约 0.3 秒后出结果。</span></div>`;
+    }
     const est = runner.ruinEst;
-    if (!ruinFresh()) {
+    if (!est || !ruinFresh()) {
       return `<div class="ruin bad">
-        <b>还没算破产概率。</b><span>阶梯必须先看到打爆概率才能运行。</span>
-        <button data-act="strat-ruin">算破产概率</button></div>`;
+        <b>还没算资金亏光概率。</b><span>点「运行」会自动先算一次；也可以现在点下面按钮。</span>
+        <button data-act="strat-ruin">算资金亏光概率</button></div>`;
     }
     const r = est.result;
+    const riskNote = r.skippedRisk && r.skippedRisk.length
+      ? `<span class="i">未模拟：${r.skippedRisk.join('、')}（抽样样本没有时间戳）</span>`
+      : '';
+    const TIP =
+      '统计口径：按当前策略与风控参数模拟多次——「历史重抽」从已记录班次里随机抽取，「理论抽样」按 95/安全线分布生成；' +
+      '概率 = 资金亏光的次数 ÷ 总次数；「平均撑到第 N 班」只统计亏光的样本；不含止损止盈（否则会把真正的亏光风险藏起来）。';
     return `<div class="ruin">
-      <b>按此注额阶梯（预算 ${fmtInt(rk.startBank)}，最多 ${r.horizon} 班，${r.sims} 次抽样）：</b>
+      <b title="${TIP}">按当前策略与风控，资金亏光概率（预算 ${fmtInt(rk.startBank)}，最多 ${r.horizon} 班，${r.sims} 次抽样）：</b>
       <span>${ruinSideText(r.historical, '历史重抽')}</span>
       <span>${ruinSideText(r.theory, '理论抽样')}</span>
+      ${riskNote}
       <button data-act="strat-ruin">重新计算</button>
     </div>`;
   }
 
   function strategyLadderReady() {
+    const rk = liveRiskCfg();
+    return rk.betMode !== 'ladder' || !ladderBlocked(rk);
+  }
+
+  /** 实盘提示行：目标倍数 / 单注上限变了要跟着变，帧刷新时单独更新这段文字 */
+  function strategyHintHtml() {
+    const c = runner.cfg;
     const rk = runner.risk;
-    return rk.betMode !== 'ladder' || (ruinFresh() && !ladderBlocked(normalizeRiskCfg(rk)));
+    const target = Number(c.target) || 1;
+    return `胜率参考：目标 ×${target.toFixed(2)} 的理论存活率约 ${pct(
+      Math.min(1, 0.95 / target)
+    )}（含 5% 机毁）。期望返还固定 96.5%，不随倍数变化。单注按 100 的倍数对齐（最低 100）、上限 ${
+      Number(rk.maxBet) > 0 ? fmtInt(rk.maxBet) : '不限'
+    } 计算。`;
   }
 
   function strategyStatusHtml() {
@@ -2295,6 +2687,12 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
       Number(rk.dailyLossLimit) > 0
         ? ` · 今日净额 <b class="${runner.daily.net >= 0 ? 'up' : 'dn'}">${signed(runner.daily.net)}</b>`
         : '';
+    if (c.backtestMode) {
+      return '回测模式：同一套参数离线回放，不会点任何站点按钮；结果在下方。';
+    }
+    if (!runner.running && runner.blockNotice) {
+      return `<b class="dn">无法启动</b>：${esc(runner.blockNotice)} · 押 ${st.rounds} 班 · 净额 <b class="${st.net >= 0 ? 'up' : 'dn'}">${signed(st.net)}</b>${dailyNote}`;
+    }
     if (runner.running) {
       return `<b class="live">运行中</b> · ${phaseText}${multNow ? ` · 当前 ×${multNow.toFixed(2)}` : ''} · 第 ${runner.seenRounds}/${c.maxRounds} 班 · 押 ${st.rounds} 班 · 净额 <b class="${st.net >= 0 ? 'up' : 'dn'}">${signed(st.net)}</b>${dailyNote}${
         runner.cooldownLeft > 0 ? ` · 冷却剩 ${runner.cooldownLeft} 班` : rk.betMode === 'ladder' ? ` · 连亏 ${runner.lossStreak}` : ''
@@ -2315,37 +2713,77 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
       : '<p class="empty">还没有执行记录</p>';
   }
 
+  function btModeOn() {
+    return !!runner.cfg.backtestMode;
+  }
+
+  function liveBtCfg() {
+    const rk = liveRiskCfg();
+    return normalizeBtCfg({
+      ...rk,
+      target: runner.cfg.target,
+      maxRounds: runner.cfg.maxRounds,
+      stopLoss: runner.cfg.stopLoss,
+      stopProfit: runner.cfg.stopProfit,
+      cooldownAfter: rk.cooldownAfter,
+      cooldownRounds: rk.cooldownRounds,
+      dailyLossLimit: rk.dailyLossLimit,
+      sessionMinutes: rk.sessionMinutes,
+    });
+  }
+
   function renderStrategy() {
     const c = runner.cfg;
     const rk = runner.risk;
     const running = runner.running;
+    const btMode = btModeOn();
     const ladderReady = strategyLadderReady();
+    const noHistory = state.store.rounds.length === 0;
 
+    // 运行中锁参数：启动时读的就是这一份，避免跑着跑着被悄悄改掉
+    const ro = running ? 'disabled' : '';
     const num = (key, label, min, step, max, hint) => `
       <label class="fld"><span>${label}${hint ? `<i>${hint}</i>` : ''}</span>
-        <input data-cfg="${key}" type="number" min="${min}" step="${step}" max="${max}" value="${c[key]}"></label>`;
-
+        <input data-cfg="${key}" type="number" min="${min}" step="${step}" max="${max}" value="${c[key]}" ${ro}></label>`;
+    const risk = (key, label, min, step, max, hint) => `
+      <label class="fld"><span>${label}${hint ? `<i>${hint}</i>` : ''}</span>
+        <input data-risk="${key}" type="number" min="${min}" step="${step}" max="${max}" value="${rk[key]}" ${ro}></label>`;
     const chk = (key, label) =>
-      `<label class="chk"><input type="checkbox" data-cfg="${key}" ${c[key] ? 'checked' : ''}><span>${label}</span></label>`;
+      `<label class="chk"><input type="checkbox" data-cfg="${key}" ${c[key] ? 'checked' : ''} ${ro}><span>${label}</span></label>`;
 
     const modeField =
       rk.betMode === 'percent'
-        ? riskNum('percent', '余额百分比', 0.01, 0.5, 100, '%')
+        ? risk('percent', '余额百分比', 0.01, 0.5, 100, '%')
         : num('bet', rk.betMode === 'ladder' ? '基础注额' : '押注 (tokens)', 100, 100, 100000, '100 起');
     const ladderFields =
       rk.betMode === 'ladder'
         ? `<div class="grid2">
-            ${riskNum('ladderAfter', '连亏 N 班起加注', 1, 1, 50, '')}
-            ${riskNum('ladderFactor', '每班加注倍率', 1.01, 0.1, 10, '×')}
+            ${risk('ladderAfter', '连亏 N 班起加注', 1, 1, 50, '')}
+            ${risk('ladderFactor', '每班加注倍率', 1.01, 0.1, 10, '×')}
           </div>
-          ${renderRuinBox()}`
+          ${!btMode ? `<div data-ruin-box>${ruinBoxHtml()}</div>` : ''}`
         : '';
+
+    const runDisabled = btMode ? false : running || !ladderReady;
+    const runLabel = btMode ? '跑回测' : '运行（实盘）';
 
     return `
       <div class="strat">
+        <div class="strat-mode">
+          <label class="chk"><input type="checkbox" data-cfg="backtestMode" ${c.backtestMode ? 'checked' : ''} ${running ? 'disabled' : ''}>
+            <span>回测模式（用已记录班次离线回放，不真下注）</span></label>
+          <span class="hint">${
+            btMode
+              ? '同一套参数：勾选时只回测，取消勾选后直接用它们实盘。'
+              : '实盘模式：默认自动登机/开伞；第一次运行会要求确认「这是真实下注」，可随时取消勾选。'
+          }</span>
+        </div>
+
+        <div class="sect"><b>下注</b><span>注额、目标、班数、止损止盈</span></div>
+        <p class="hint" data-lot-hint>注额必须是 100 的倍数：倍率与基础注额组合后不是整百会向下对齐（基础 200 × 倍率 1.5 = 300 合法；基础 100 × 倍率 1.5 → 150 会按 100 下注）。</p>
         <div class="grid2">
           <label class="fld"><span>注额模式</span>
-            <select data-risk="betMode">
+            <select data-risk="betMode" ${ro}>
               <option value="fixed" ${rk.betMode === 'fixed' ? 'selected' : ''}>固定金额</option>
               <option value="percent" ${rk.betMode === 'percent' ? 'selected' : ''}>余额百分比</option>
               <option value="ladder" ${rk.betMode === 'ladder' ? 'selected' : ''}>连亏阶梯</option>
@@ -2354,182 +2792,145 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
         </div>
         <div class="grid2">
           ${modeField}
-          ${riskNum('startBank', '策略预算', 100, 1000, 1e9, '虚拟余额')}
+          ${risk('startBank', '策略预算', 100, 1000, 1e9, '虚拟余额')}
         </div>
         <div class="grid2">
-          ${riskNum('maxBet', '单注上限', 0, 100, 1e9, '0=不限')}
+          ${risk('maxBet', '单注上限', 0, 100, 1e9, '0=不限')}
           ${num('maxRounds', '最多班数', 1, 1, 999, '')}
         </div>
         <div class="grid2">
           ${num('stopLoss', '止损', 0, 100, 1e9, '0=不限')}
           ${num('stopProfit', '止盈', 0, 100, 1e9, '0=不限')}
         </div>
+        ${ladderFields}
+        ${
+          btMode
+            ? '<p class="hint">风控和执行参数只在实盘生效，回测不会用它们。</p>'
+            : ''
+        }
+        <div class="sect"><b>风控</b><span>${btMode ? '仅实盘生效' : '单日、冷却、会话'}</span></div>
         <div class="grid2">
-          ${riskNum('dailyLossLimit', '单日最大亏损', 0, 100, 1e9, '0=不限')}
-          ${riskNum('sessionMinutes', '会话上限 (分)', 0, 1, 1440, '0=不限')}
+          ${risk('dailyLossLimit', '单日最大亏损', 0, 100, 1e9, '0=不限')}
+          ${risk('sessionMinutes', '会话上限 (分)', 0, 1, 1440, '0=不限')}
         </div>
         <div class="grid2">
-          ${riskNum('cooldownAfter', '连亏 N 班冷却', 0, 1, 50, '0=关')}
-          ${riskNum('cooldownRounds', '冷却 M 班', 0, 1, 100, '0=关')}
+          ${risk('cooldownAfter', '连亏 N 班冷却', 0, 1, 50, '0=关')}
+          ${risk('cooldownRounds', '冷却 M 班', 0, 1, 100, '0=关')}
+        </div>
+        <div class="sect"><b>执行</b><span>${btMode ? '仅实盘生效 · 默认打开' : '默认打开，可随时取消'}</span></div>
+        <div class="chks">
+          ${chk('autoBoard', '自动登机')}
+          ${chk('autoDeploy', '自动开伞')}
         </div>
         <div class="grid2">
           ${num('leadMs', '提前量 (ms)', 0, 10, 1000, '抵消延迟')}
           <span></span>
         </div>
-        ${ladderFields}
-        <div class="chks">
-          ${chk('dryRun', '试运行（不真押注，只算结果）')}
-          ${chk('autoBoard', '自动登机')}
-          ${chk('autoDeploy', '自动开伞')}
-        </div>
+        <p class="hint">登机固定等 2s 再点（窗口有十几秒，等页面就绪）；开伞不加延迟，仍按「最后一帧 + 本地时间 + 13%/秒 + 提前量」外推。找不到按钮按 500ms 重试，同一按钮不连点。</p>
         <div class="row gap">
-          <button class="go" data-act="strat-run" ${running || !ladderReady ? 'disabled' : ''}>运行</button>
-          <button data-act="strat-stop" ${running ? '' : 'disabled'}>停止</button>
+          <button class="go" data-act="strat-run" ${btMode ? 'data-bt="run"' : ''} ${runDisabled ? 'disabled' : ''}>${runLabel}</button>
+          ${btMode ? '' : `<button data-act="strat-stop" ${running ? '' : 'disabled'}>停止</button>`}
         </div>
+        ${running ? '<p class="hint">运行中：参数已锁定，改动在下次启动生效（先点「停止」再改）。</p>' : ''}
         ${
-          rk.betMode === 'ladder'
-            ? `<p class="bt-warn" data-ladder-warn ${ladderReady ? 'hidden' : ''}>阶梯参数已改：先点上方「算破产概率」，看到打爆概率后才能运行。</p>`
+          !btMode
+            ? `<p class="bt-warn" data-run-reason ${ladderBlocked(liveRiskCfg()) ? '' : 'hidden'}>${
+                ladderBlocked(liveRiskCfg()) || ''
+              }</p>`
             : ''
         }
+        ${runner.blockNotice && !btMode ? `<p class="bt-warn" data-start-block>无法启动：${esc(runner.blockNotice)}</p>` : ''}
         <p class="status" data-strat-status>${strategyStatusHtml()}</p>
-        <p class="hint">胜率参考：目标 ×${c.target.toFixed(2)} 的理论存活率约 ${pct(Math.min(1, 0.95 / c.target))}（含 5% 机毁）。期望返还固定 96.5%，不随倍数变化。单注按站点最低 100、上限 ${Number(rk.maxBet) > 0 ? fmtInt(rk.maxBet) : '不限'} 计算。</p>
-        <div data-strat-log>${strategyLogHtml()}</div>
+        ${
+          btMode
+            ? noHistory
+              ? '<p class="bt-warn">还没有历史班次：先在 /sky 跑几班，再回来跑回测。</p>'
+              : ''
+            : `<p class="hint" data-strat-hint>${strategyHintHtml()}</p>
+        <div data-strat-log>${strategyLogHtml()}</div>`
+        }
       </div>
-      ${renderBacktest()}`;
+      ${btMode ? renderBacktest() : ''}`;
   }
 
-  /* ---- 回放回测：UI（只读本机记录，永远不动站点） ---- */
-  function btNumField(key, label, min, step, max, hint) {
-    const g = bt.groups[bt.active];
-    return `<label class="fld"><span>${label}${hint ? `<i>${hint}</i>` : ''}</span>
-      <input data-btcfg="${key}" type="number" min="${min}" step="${step}" max="${max}" value="${g[key]}"></label>`;
+  /* ---- 回测：共用上方参数，单组单行 ---- */
+  function btSourceHtml(n) {
+    return `数据源：本机已记录 <b>${n}</b> 班（最多 400，不使用外部文件）`;
   }
 
   function renderBacktest() {
-    const g = bt.groups[bt.active];
     const available = state.store.rounds.length;
-    const enabled = BT_GROUPS.filter((k) => bt.groups[k].enabled);
-    const tabs = BT_GROUPS.map(
-      (k) =>
-        `<button data-bt="group" data-g="${k}" class="${k === bt.active ? 'on' : ''}">${k}${
-          bt.groups[k].enabled ? ' ●' : ''
-        }</button>`
-    ).join('');
-    const modeField =
-      g.betMode === 'percent'
-        ? `<label class="fld"><span>余额百分比<i>%</i></span><input data-btcfg="percent" type="number" min="0.01" step="0.5" max="100" value="${g.percent}"></label>`
-        : `<label class="fld"><span>${g.betMode === 'ladder' ? '基础注额' : '固定押注'}<i>tokens</i></span><input data-btcfg="bet" type="number" min="100" step="100" max="100000" value="${g.bet}"></label>`;
-    const ladderFields =
-      g.betMode === 'ladder'
-        ? `<div class="grid2">
-            ${btNumField('ladderAfter', '连亏 N 班起加注', 1, 1, 50, '')}
-            ${btNumField('ladderFactor', '每班加注倍率', 1.01, 0.1, 10, '×')}
-          </div>`
-        : '';
-
     return `<div class="bt">
-      <div class="bt-hd"><b>回放回测</b><span>用已记录的班次离线重放参数，不点站点按钮、不发请求</span></div>
-      <div class="bt-src">数据源：本机已记录 <b>${available}</b> 班（最多 400）
-        <button data-bt="import">导入 JSON</button>
-        <button data-bt="export" ${available ? '' : 'disabled'}>导出 JSON</button>
-      </div>
-      <div class="bt-tabs">${tabs}
-        <label class="chk"><input type="checkbox" data-bt-enable="${bt.active}" ${g.enabled ? 'checked' : ''}><span>启用 ${bt.active} 组</span></label>
-      </div>
-      <div class="grid2">
-        ${btNumField('startBank', '起始资金', 100, 1000, 1e9, '')}
-        <label class="fld"><span>押注模式</span>
-          <select data-btcfg="betMode">
-            <option value="fixed" ${g.betMode === 'fixed' ? 'selected' : ''}>固定金额</option>
-            <option value="percent" ${g.betMode === 'percent' ? 'selected' : ''}>余额百分比</option>
-            <option value="ladder" ${g.betMode === 'ladder' ? 'selected' : ''}>连亏阶梯</option>
-          </select></label>
-      </div>
-      <div class="grid2">${modeField}${btNumField('target', '目标开伞倍数', 1, 0.05, 50, '×1.20 ≈ 120 m')}</div>
-      ${ladderFields}
-      <div class="grid2">${btNumField('maxRounds', '最多班数', 0, 1, 999, '0=不限')}${btNumField('maxBet', '单注上限', 0, 100, 1e9, '0=不限')}</div>
-      <div class="grid2">${btNumField('stopLoss', '止损', 0, 100, 1e9, '0=不限')}${btNumField('stopProfit', '止盈', 0, 100, 1e9, '0=不限')}</div>
-      <div class="row gap">
-        <button class="go" data-bt="run" ${enabled.length ? '' : 'disabled'}>跑回放（${enabled.length} 组）</button>
-      </div>
-      ${bt.msg ? `<p class="bt-msg">${esc(bt.msg)}</p>` : ''}
+      <div class="bt-hd"><b>回测</b><span>用本机已记录的班次离线回放，一次只跑上方这一套参数</span></div>
+      <div class="bt-src" data-bt-src>${btSourceHtml(available)}</div>
+      <p class="bt-warn" data-bt-nohist ${available ? 'hidden' : ''}>还没有历史班次：先在 /sky 跑几班，再回来回测。</p>
+      ${
+        bt.msg
+          ? `<p class="bt-msg">${esc(bt.msg)}</p>`
+          : '<p class="hint">上方参数就是本次回测参数；点上方「跑回测」。结果默认只显示关键列。</p>'
+      }
       ${renderBtResults()}
-      <p class="hint">回放只读本机记录；真下注仍由上面的「运行」控制，默认试运行。单注按站点最低 100 起算。回放假设每班都在目标倍数精确开伞，不模拟点击延迟。</p>
     </div>`;
   }
 
   function renderBtResults() {
-    const res = bt.results;
-    if (!res) return `<p class="empty">调好参数点「跑回放」。可勾选 2–3 组一起跑，基于同一批班次。</p>`;
-    const ks = BT_GROUPS.filter((k) => res.groups[k]);
-    if (!ks.length) return `<p class="empty">这次没有跑任何组</p>`;
-    const warn = ks.map((k) => res.groups[k].sampleWarning).filter(Boolean)[0];
-    const rows = ks
-      .map((k) => {
-        const r = res.groups[k];
-        const mode =
-          r.cfg.betMode === 'percent'
-            ? `${r.cfg.percent}%`
-            : r.cfg.betMode === 'ladder'
-              ? `阶梯 ${fmtCoin(r.cfg.bet)} ×${r.cfg.ladderFactor}`
-              : fmtCoin(r.cfg.bet);
-        const ruin = r.ruined ? `<span class="dn">第 ${r.ruinedAt + 1} 班</span>` : '—';
-        return `<tr>
-          <td class="l"><b style="color:${BT_COLORS[k]}">${k}</b></td>
-          <td class="l">${mode}</td>
-          <td>${r.rounds}${r.available > r.rounds ? `<i>/${r.available}</i>` : ''}</td>
-          <td class="${r.finalNet >= 0 ? 'up' : 'dn'}">${signed(r.finalNet)}</td>
-          <td>${fmtCoin(r.maxDrawdown)}<i>${pct(r.maxDrawdownPct)}</i></td>
-          <td>${r.maxLossStreak}</td>
-          <td>${ruin}</td>
-          <td>${r.actualRtp == null ? '—' : pct(r.actualRtp)}</td>
-        </tr>`;
-      })
-      .join('');
-
-    const cur = res.groups[bt.active];
-    let detail = '';
-    if (cur && cur.rows.length) {
-      const tail = cur.rows.slice(-24);
-      detail = `<div class="chartbar"><span>${bt.active} 组逐班明细（最近 ${tail.length} 班）</span><span>理论返还 ${pct(0.965)}</span></div>
+    const res = bt.result;
+    if (!res) return `<p class="empty">调好参数后点上方「跑回测」。</p>`;
+    const r = res.run;
+    const ruin = r.ruined ? `<span class="dn">第 ${r.ruinedAt + 1} 班</span>` : '—';
+    const tail = r.rows.slice(-24);
+    const detail = tail.length
+      ? `<details><summary>逐班明细（最近 ${tail.length} 班）</summary>
         <div class="bt-detail"><table><thead><tr><th class="l">班次</th><th>押注</th><th class="l">安全线</th><th class="l">结果</th><th>净额</th><th>资金</th></tr></thead>
         <tbody>${tail
           .map(
-            (r) => `<tr>
-            <td class="l">#${r.n || r.i + 1}</td>
-            <td>${fmtCoin(r.bet)}</td>
-            <td class="l">${r.exploded ? '<span class="dn">机毁</span>' : multRaw(r.safe)}</td>
-            <td class="l ${r.won ? 'up' : 'dn'}">${r.won ? `赢 ×${cur.cfg.target.toFixed(2)}` : '输'}</td>
-            <td class="${r.net >= 0 ? 'up' : 'dn'}">${signed(r.net)}</td>
-            <td>${fmtCoin(r.bank)}</td>
+            (x) => `<tr>
+            <td class="l">#${x.n || x.i + 1}</td>
+            <td>${fmtCoin(x.bet)}</td>
+            <td class="l">${x.exploded ? '<span class="dn">机毁</span>' : multRaw(x.safe)}</td>
+            <td class="l">${x.cooling ? '<span>冷却</span>' : x.won ? `<span class="up">赢 ×${r.cfg.target.toFixed(2)}</span>` : '<span class="dn">输</span>'}</td>
+            <td class="${x.net >= 0 ? 'up' : 'dn'}">${signed(x.net)}</td>
+            <td>${fmtCoin(x.bank)}</td>
           </tr>`
           )
-          .join('')}</tbody></table></div>`;
-    }
-
-    return `<div class="chartbar"><span>净额曲线 · 同一批班次</span></div>
+          .join('')}</tbody></table></div></details>`
+      : '';
+    const coolingNote = r.coolingRounds > 0 ? `<span>冷却 ${r.coolingRounds} 班未下注</span>` : '';
+    return `<div class="chartbar"><span>净额曲线 · 本机 ${res.sourceCount} 班</span>${coolingNote}</div>
+      ${r.stopReason ? `<p class="bt-warn" data-bt-stop>已停止：${esc(r.stopReason)}（共回放 ${r.rounds} 班）</p>` : ''}
+      ${r.riskNotice ? `<p class="bt-warn" data-bt-risk-notice>${esc(r.riskNotice)}</p>` : ''}
       <canvas data-bt-chart height="110"></canvas>
       <table class="bt-sum"><thead><tr>
-        <th class="l">组</th><th class="l">注额</th><th>班</th><th>最终净额</th>
-        <th>最大回撤</th><th>最长连亏</th><th>破产</th><th>返还率</th>
-      </tr></thead><tbody>${rows}</tbody></table>
-      ${ks
-        .map((k) => {
-          const ru = res.groups[k].ruin;
-          if (!ru) return '';
-          const t = ru.theory;
-          const h = ru.historical;
-          const avg = t.avgRuinRound == null ? '未打爆' : `平均第 ${t.avgRuinRound.toFixed(1)} 班`;
-          return `<p class="bt-warn">${k} 组阶梯：理论打爆 ${pct(t.prob)}（${avg}）· 历史重抽 ${h ? pct(h.prob) : '—'}</p>`;
-        })
-        .join('')}
-      ${warn ? `<p class="bt-warn">${warn}</p>` : ''}
-      <p class="hint">实际返还率对照理论 96.5%，样本越多越接近。「破产」= 余额不够下一注所需金额。阶梯的破产概率按理论分布 + 历史重抽各 200 次估算。</p>
+        <th>净额</th>
+        <th title="最多亏了多少（括号里是占最初资金的比例）">最多亏了多少</th>
+        <th title="最长连续输掉几班">最长连输</th>
+        <th title="资金亏光 = 余额不够下一注所需金额">资金亏光</th>
+        <th>返还率</th>
+      </tr></thead><tbody>
+        <tr>
+          <td class="${r.finalNet >= 0 ? 'up' : 'dn'}">${signed(r.finalNet)}</td>
+          <td>${fmtCoin(r.maxDrawdown)}<i>${pct(r.maxDrawdownPct)}</i></td>
+          <td>${r.maxLossStreak}</td>
+          <td class="bt-ruin" title="资金亏光 = 余额不够下一注所需金额">${ruin}</td>
+          <td>${r.actualRtp == null ? '—' : pct(r.actualRtp)}</td>
+        </tr>
+      </tbody></table>
+      ${
+        r.ruin
+          ? `<p class="bt-warn" title="按当前策略与风控模拟多次；只统计亏光的样本算「平均撑到第几班」；不含止损止盈。">按当前策略与风控，资金亏光概率：理论抽样 ${pct(r.ruin.theory.prob)}（${
+              r.ruin.theory.avgRuinRound == null
+                ? '没亏光'
+                : `平均撑到第 ${r.ruin.theory.avgRuinRound.toFixed(1)} 班`
+            }）· 历史重抽 ${r.ruin.historical ? pct(r.ruin.historical.prob) : '—'}</p>`
+          : ''
+      }
+      ${r.sampleWarning ? `<p class="bt-warn">${r.sampleWarning}</p>` : ''}
+      <p class="hint">实际返还率对照理论 96.5%。「资金亏光」= 余额不够下一注所需金额，「最多亏了多少」括号里是占最初资金的比例。</p>
       ${detail}`;
   }
 
   function drawBacktest(canvas, res) {
-    if (!canvas || !res) return;
+    if (!canvas || !res || !res.run || !res.run.rows.length) return;
     const dpr = window.devicePixelRatio || 1;
     const w = canvas.clientWidth || 380;
     const h = 110;
@@ -2540,11 +2941,8 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
 
-    const ks = BT_GROUPS.filter((k) => res.groups[k] && res.groups[k].rows.length);
-    if (!ks.length) return;
-    const maxLen = Math.max(...ks.map((k) => res.groups[k].rows.length));
-    const vals = [0];
-    for (const k of ks) for (const r of res.groups[k].rows) vals.push(r.cumNet);
+    const rows = res.run.rows;
+    const vals = [0, ...rows.map((r) => r.cumNet)];
     let lo = Math.min(...vals);
     let hi = Math.max(...vals);
     if (hi - lo < 1) {
@@ -2555,7 +2953,7 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
     const bottom = 10;
     const left = 32;
     const right = 6;
-    const X = (i) => left + (maxLen <= 1 ? 0 : (i / (maxLen - 1)) * (w - left - right));
+    const X = (i) => left + (rows.length <= 1 ? 0 : (i / rows.length) * (w - left - right));
     const Y = (v) => h - bottom - ((v - lo) / (hi - lo)) * (h - top - bottom);
 
     ctx.strokeStyle = 'rgba(255,255,255,.07)';
@@ -2579,117 +2977,39 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
       ctx.stroke();
       ctx.setLineDash([]);
     }
-
-    for (const k of ks) {
-      const rows = res.groups[k].rows;
-      ctx.strokeStyle = BT_COLORS[k];
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.moveTo(X(0), Y(0));
-      rows.forEach((r, i) => ctx.lineTo(X(i + 1), Y(r.cumNet)));
-      ctx.stroke();
-    }
+    ctx.strokeStyle = '#d6b26a';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(X(0), Y(0));
+    rows.forEach((r, i) => ctx.lineTo(X(i + 1), Y(r.cumNet)));
+    ctx.stroke();
   }
 
   function runBacktest() {
+    if (!runner.cfg.backtestMode) return;
     const rounds = state.store.rounds;
-    const ks = BT_GROUPS.filter((k) => bt.groups[k].enabled);
-    if (!ks.length) {
-      bt.msg = '至少启用一组参数再跑';
+    if (!rounds.length) {
+      bt.msg = '还没有历史班次：先在 /sky 跑几班，再回来回测';
+      bt.result = null;
       renderNow();
       return;
     }
-    const blocked = ks.map((k) => ladderBlocked(bt.groups[k])).filter(Boolean)[0];
+    const cfg = liveBtCfg();
+    const blocked = ladderBlocked(cfg);
     if (blocked) {
-      bt.msg = `${blocked}，阶梯回放不能跑`;
+      bt.msg = `${blocked}，回测不能跑（在「单注上限」里设置一个大于 0 的值）`;
       renderNow();
       return;
     }
-    const groups = {};
-    for (const k of ks) {
-      const r = playthrough(rounds, bt.groups[k]);
-      if (bt.groups[k].betMode === 'ladder') r.ruin = ruinEstimate(rounds, bt.groups[k], { sims: 200, seed: 20261202 });
-      groups[k] = r;
-    }
-    bt.results = { at: Date.now(), sourceCount: rounds.length, groups };
-    bt.msg = `回放完成：${rounds.length} 班 × ${ks.length} 组（${ks.join(' / ')}）`;
+    const r = playthrough(rounds, cfg);
+    if (cfg.betMode === 'ladder') r.ruin = ruinEstimate(rounds, cfg, { sims: 200, seed: 20261202 });
+    bt.result = { at: Date.now(), sourceCount: rounds.length, run: r };
+    bt.msg = `回测完成：${rounds.length} 班`;
     renderNow();
   }
 
-  function handleBacktestClick(act, k) {
-    if (act === 'group') {
-      if (k && bt.groups[k]) {
-        bt.active = k;
-        saveBt();
-        renderNow();
-      }
-      return;
-    }
-    if (act === 'run') return runBacktest();
-    if (act === 'import') return importRoundsFile();
-    if (act === 'export') return exportRoundsJson();
-  }
-
-  function downloadText(name, text, type) {
-    const blob = new Blob([text], { type: type || 'text/plain;charset=utf-8' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = name;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-  }
-
-  function stamp() {
-    return new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
-  }
-
-  function exportRoundsJson() {
-    const rounds = state.store.rounds;
-    if (!rounds.length) return;
-    const payload = { v: 1, kind: 'sky-journal-rounds', exportedAt: new Date().toISOString(), rounds };
-    downloadText(`sky-journal-rounds-${stamp()}.json`, JSON.stringify(payload, null, 2), 'application/json');
-    bt.msg = `已导出 ${rounds.length} 班 JSON`;
-    renderNow();
-  }
-
-  function importRoundsFile() {
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.json,application/json';
-    input.style.display = 'none';
-    document.body.appendChild(input);
-    input.addEventListener(
-      'change',
-      async () => {
-        const file = input.files && input.files[0];
-        input.remove();
-        if (!file) return;
-        let text = '';
-        try {
-          text = await file.text();
-        } catch {
-          bt.msg = '读取文件失败';
-          renderNow();
-          return;
-        }
-        const parsed = parseRoundsJson(text);
-        if (!parsed.ok) {
-          bt.msg = `导入失败：${parsed.error}`;
-          renderNow();
-          return;
-        }
-        const before = new Set(state.store.rounds.map((r) => r.id));
-        const fresh = parsed.rounds.filter((r) => !before.has(r.id)).length;
-        state.store.rounds = mergeRounds(state.store.rounds, parsed.rounds, MAX_ROUNDS);
-        for (const r of state.store.rounds) state.seen.add(r.id);
-        saveStore(state.store);
-        const capNote = state.store.rounds.length >= MAX_ROUNDS ? '（已到 400 班上限，旧班被挤出）' : '';
-        bt.msg = `导入完成：新增 ${fresh} 班${parsed.skipped ? `，跳过 ${parsed.skipped} 条` : ''}，现在共 ${state.store.rounds.length} 班${capNote}`;
-        renderNow();
-      },
-      { once: true }
-    );
-    input.click();
+  function handleBacktestClick(act) {
+    if (act === 'run') runBacktest();
   }
 
   function navHtml(tabs) {
@@ -2731,8 +3051,6 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
     let sel = '';
     if (d.cfg) sel = `[data-cfg="${d.cfg}"]`;
     else if (d.risk) sel = `[data-risk="${d.risk}"]`;
-    else if (d.btcfg) sel = `[data-btcfg="${d.btcfg}"]`;
-    else if (d.btEnable) sel = `[data-bt-enable="${d.btEnable}"]`;
     else if ('chartwin' in d) sel = '[data-chartwin]';
     if (!sel) return null;
     return {
@@ -2785,10 +3103,13 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
     if (status) status.innerHTML = strategyStatusHtml();
     const log = body.querySelector('[data-strat-log]');
     if (log) log.innerHTML = strategyLogHtml();
-    const run = body.querySelector('[data-act="strat-run"]');
-    const stop = body.querySelector('[data-act="strat-stop"]');
-    if (run) run.disabled = runner.running || !strategyLadderReady();
-    if (stop) stop.disabled = !runner.running;
+    const src = body.querySelector('[data-bt-src]');
+    if (src) src.innerHTML = btSourceHtml(state.store.rounds.length);
+    const nohist = body.querySelector('[data-bt-nohist]');
+    if (nohist) nohist.hidden = state.store.rounds.length > 0;
+    const hint = body.querySelector('[data-strat-hint]');
+    if (hint) hint.innerHTML = strategyHintHtml();
+    syncRunButtons(body);
     refreshLadderLock();
   }
 
@@ -2849,9 +3170,13 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
     } else {
       R.grip.style.display = '';
       R.wrap.querySelector('[data-act="collapse"]').style.display = '';
+      const av = state.floatAvoid;
+      R.wrap.style.top = av ? 'auto' : '';
+      R.wrap.style.bottom = av ? `${av.bottom}px` : '';
       if (state.collapsed) {
         R.panel.hidden = true;
         R.fab.hidden = false;
+        R.fab.textContent = runner.stopReason ? '✈ 已停止 · 展开' : '✈ 航班记录';
         return;
       }
       R.panel.hidden = false;
@@ -2859,28 +3184,25 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
       if (state.size) {
         R.panel.style.width = `${state.size.w}px`;
         R.panel.style.height = `${state.size.h}px`;
-        R.panel.style.maxHeight = 'none';
+        R.panel.style.maxHeight = av ? `${av.maxH}px` : 'none';
       } else {
         R.panel.style.width = '';
         R.panel.style.height = '';
-        R.panel.style.maxHeight = '';
+        R.panel.style.maxHeight = av ? `${av.maxH}px` : '';
       }
     }
 
     R.sub.textContent = `${st.total} 班 · ${state.store.rounds.reduce((a, r) => a + r.players.length, 0)} 人次`;
     R.edge.textContent = edge == null ? '等待数据…' : `实际返还 ${pct(1 + edge)} · 理论 96.5%`;
-    if (passive && snapR && state.tab === 'strategy') {
-      // 正在编辑策略参数：不要替换 DOM，只刷新状态/日志/按钮
+    if (passive && state.tab === 'strategy' && R.body.querySelector('.strat')) {
+      // 帧刷新一律不重建策略/回测 DOM：只更新状态行、日志、按钮锁、数据源计数
       updateStrategyLive();
     } else {
       R.body.innerHTML = tabHtml(st);
       if (state.tab === 'overview' && !docked) drawChart(R.body.querySelector('canvas'), state.store.rounds, state.chart);
       if (state.tab === 'strategy') {
-        const run = R.body.querySelector('[data-act="strat-run"]');
-        const stop = R.body.querySelector('[data-act="strat-stop"]');
-        if (run) run.disabled = runner.running || !strategyLadderReady();
-        if (stop) stop.disabled = !runner.running;
-        drawBacktest(R.body.querySelector('[data-bt-chart]'), bt.results);
+        syncRunButtons(R.body);
+        drawBacktest(R.body.querySelector('[data-bt-chart]'), bt.result);
       }
       restoreEditor(R, snapR);
     }
@@ -3161,7 +3483,6 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
     loadStrategy();
     loadRisk();
     loadDaily();
-    loadBt();
     loadSize();
     loadChartWin();
     loadLists();
@@ -3204,6 +3525,7 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
       normalizeBtCfg,
       normalizeRiskCfg,
       betSize,
+      betPlan,
       nextCooldown,
       dayKey,
       rollDaily,
@@ -3213,10 +3535,10 @@ canvas { width: 100%; display: block; border-radius: 8px; background: rgba(0,0,0
       ladderBlocked,
       ruinEstimate,
       playthrough,
-      parseRoundsJson,
-      mergeRounds,
       chartWindow,
       topByAbsNet,
+      migrateStrategyCfg,
+      STRAT_DEFAULTS,
     };
   } else {
     boot();

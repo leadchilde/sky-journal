@@ -15,7 +15,7 @@
       <h1>策略自测页</h1>
       <p>这个页面只做两件事：往本机 <code>localStorage</code> 写一批确定性样例班次，然后加载 <code>sky-journal.user.js</code>；假 WebSocket 只接受自测脚本手动推的状态。</p>
       <p>不连 casino 站点、不发请求。打开后看右下角面板 →「策略」：上面是执行器参数，下面是回放回测。</p>
-      <p>重新载入本页会重置样例数据；回放参数存在 <code>dsh.sky-journal.backtest.v1</code>，也会被重置。</p>
+      <p>重新载入本页会重置样例数据；策略/风控参数也会被重置。</p>
     </div>
     <script>
       (function () {
@@ -99,7 +99,48 @@
           return true;
         };
 
+        // 可选：假站点下注控件，给执行器「真点按钮」自测用（?board=1）
+        if (new URLSearchParams(location.search).get('board') === '1') {
+          var site = document.createElement('div');
+          site.id = 'fake-site';
+          site.style.cssText = 'position:fixed;right:24px;bottom:84px;z-index:5;background:#222;padding:10px;border-radius:8px;';
+          site.innerHTML =
+            '<div class="sky-pass"><input aria-label="押注金额" inputmode="numeric" style="width:120px" value="100"></div>' +
+            '<span class="sky-bet-hint" hidden style="color:#ef8f8f;font-size:11px"></span>' +
+            '<button id="fake-board">登机</button>' +
+            '<button class="deploy sky-stage-deploy" aria-label="开伞">开伞</button>';
+          document.body.appendChild(site);
+          // ?strictbet=1：模拟站点只接受 100 的倍数，否则禁用「登机」并显示红字
+          if (qs.get('strictbet') === '1') {
+            var betInput = site.querySelector('.sky-pass input');
+            var boardBtn = site.querySelector('#fake-board');
+            var hint = site.querySelector('.sky-bet-hint');
+            var syncBet = function () {
+              var bad = Number(betInput.value) % 100 !== 0 || Number(betInput.value) < 100;
+              boardBtn.disabled = bad;
+              hint.hidden = !bad;
+              hint.textContent = bad ? '须为 100 的倍数' : '';
+            };
+            betInput.addEventListener('input', syncBet);
+            betInput.addEventListener('change', syncBet);
+            syncBet();
+          }
+          window.__boardClicks = 0;
+          window.__deployClicks = 0;
+          document.getElementById('fake-board').addEventListener('click', function () {
+            window.__boardClicks++;
+            window.__lastBoardAt = Date.now();
+          });
+          document.querySelector('button.deploy').addEventListener('click', function () {
+            window.__deployClicks++;
+            window.__lastDeployAt = Date.now();
+          });
+        }
+
         // 可选：假站点布局，给「停靠」模式自测用（?dock=1）
+        if (new URLSearchParams(location.search).get('float') === '1') {
+          localStorage.setItem('dsh.sky-journal.mode.v1', 'float');
+        }
         if (new URLSearchParams(location.search).get('dock') === '1') {
           var hall = document.createElement('div');
           hall.className = 'hall-body';
@@ -109,6 +150,20 @@
           layout.className = 'sky-game-layout';
           layout.style.cssText = 'width:100%;height:100%;';
           hall.appendChild(layout);
+          if (qs.get('console') === '1') {
+            var bar = document.createElement('div');
+            bar.style.cssText = 'position:absolute;right:60px;bottom:60px;z-index:3;';
+            bar.innerHTML =
+              '<div class="sky-pass"><input aria-label="押注金额" inputmode="numeric" style="width:110px"></div>' +
+              '<button id="console-board">登机</button>' +
+              '<button class="deploy sky-stage-deploy" aria-label="开伞">开伞</button>';
+            hall.appendChild(bar);
+            document.querySelectorAll('#console-board, button.deploy').forEach(function (b) {
+              b.addEventListener('click', function () {
+                window.__consoleClicks = (window.__consoleClicks || 0) + 1;
+              });
+            });
+          }
           document.body.appendChild(hall);
         }
 

@@ -68,6 +68,10 @@ test('A. 策略页连续输入 20 字符不丢焦点，参数保存并生效', a
 
   await page.evaluate(() => clearInterval((window as any).__typingTimer))
   await bet.fill('1500')
+  // 切到实盘：需要手动勾自动登机，并确认一次真实下注
+  await root.locator('input[data-cfg="backtestMode"]').uncheck()
+  await root.locator('input[data-cfg="autoBoard"]').check()
+  page.once('dialog', (d) => d.accept())
   await root.locator('button[data-act="strat-run"]').click()
   await expect(root.locator('.status')).toContainText('运行中')
   const savedBet = await page.evaluate(() => JSON.parse(localStorage.getItem('dsh.sky-journal.strategy.v1') as string).bet)

@@ -67,32 +67,18 @@ test('1. 面板挂载：航班记录仪出现，记录 80 班', async ({ page },
   await page.screenshot({ path: resolve(SHOTS, 'replay-panel-80.png') })
 })
 
-test('2. 策略页跑回放：三组汇总行 + 净额曲线有非透明像素', async ({ page }, testInfo) => {
+test('2. 回测模式跑一套参数：汇总行 + 净额曲线有非透明像素', async ({ page }, testInfo) => {
   watchErrors(page, testInfo)
   const root = await openStrategy(page)
 
-  // 默认只启用 A 组；把 B、C 也启用 → 三组一起跑
-  for (const k of ['B', 'C']) {
-    await root.locator(`.bt-tabs button[data-g="${k}"]`).click()
-    const cb = root.locator(`input[data-bt-enable="${k}"]`)
-    await expect(cb).not.toBeChecked()
-    await cb.check()
-    await expect(cb).toBeChecked()
-  }
-
   const run = root.locator('button[data-bt="run"]')
-  await expect(run).toHaveText('跑回放（3 组）')
+  await expect(run).toHaveText('跑回测')
 
-  // 滚到回放区再点
   await root.locator('.bt').scrollIntoViewIfNeeded()
   await run.click()
-  await expect(root.locator('.bt-msg')).toContainText('回放完成：80 班 × 3 组')
+  await expect(root.locator('.bt-msg')).toContainText('回测完成：80 班')
 
-  const rows = root.locator('.bt-sum tbody tr')
-  await expect(rows).toHaveCount(3)
-  for (const [i, k] of ['A', 'B', 'C'].entries()) {
-    await expect(rows.nth(i).locator('td').first()).toHaveText(k)
-  }
+  await expect(root.locator('.bt-sum tbody tr')).toHaveCount(1)
 
   const canvas = root.locator('canvas[data-bt-chart]')
   const px = await canvas.evaluate((c: HTMLCanvasElement) => {
@@ -108,24 +94,24 @@ test('2. 策略页跑回放：三组汇总行 + 净额曲线有非透明像素',
   expect(px.nonzero).toBeGreaterThan(0)
 
   await root.locator('.bt-sum').scrollIntoViewIfNeeded()
-  await page.screenshot({ path: resolve(SHOTS, 'replay-3groups.png') })
+  await page.screenshot({ path: resolve(SHOTS, 'replay-1group.png') })
 })
 
-test('3. 破产判定：A 组 2500 起始 / 固定 1000 / 止损 0 → 破产列「第 N 班」', async ({ page }, testInfo) => {
+test('3. 资金亏光判定：2500 起始 / 固定 1000 / 止损 0 → 资金亏光列「第 N 班」', async ({ page }, testInfo) => {
   watchErrors(page, testInfo)
   const root = await openStrategy(page)
 
-  await root.locator('input[data-btcfg="startBank"]').fill('2500')
-  await root.locator('input[data-btcfg="bet"]').fill('1000')
-  await root.locator('input[data-btcfg="stopLoss"]').fill('0')
-  await expect(root.locator('input[data-btcfg="startBank"]')).toHaveValue('2500')
-  await expect(root.locator('input[data-btcfg="bet"]')).toHaveValue('1000')
+  await root.locator('input[data-risk="startBank"]').fill('2500')
+  await root.locator('input[data-cfg="bet"]').fill('1000')
+  await root.locator('input[data-cfg="stopLoss"]').fill('0')
+  await expect(root.locator('input[data-risk="startBank"]')).toHaveValue('2500')
+  await expect(root.locator('input[data-cfg="bet"]')).toHaveValue('1000')
 
   await root.locator('.bt').scrollIntoViewIfNeeded()
   await root.locator('button[data-bt="run"]').click()
-  await expect(root.locator('.bt-msg')).toContainText('回放完成')
+  await expect(root.locator('.bt-msg')).toContainText('回测完成')
 
-  const ruinCell = root.locator('.bt-sum tbody tr').first().locator('td:nth-child(7)')
+  const ruinCell = root.locator('.bt-sum tbody tr').first().locator('td.bt-ruin')
   await expect(ruinCell).toHaveText(/第 \d+ 班/)
   await expect(ruinCell).not.toHaveText('—')
 
@@ -151,11 +137,38 @@ test('4. 样本不足：localStorage 只有 5 班 → 出现「样本不足」�
   await root.locator('.bt').scrollIntoViewIfNeeded()
   await root.locator('button[data-bt="run"]').click()
 
-  await expect(root.locator('.bt-msg')).toContainText('回放完成：5 班')
+  await expect(root.locator('.bt-msg')).toContainText('回测完成：5 班')
   const warn = root.locator('.bt-warn', { hasText: '样本不足' })
   await expect(warn).toBeVisible()
   await expect(warn).toContainText('只回放了 5 班')
 
   await warn.scrollIntoViewIfNeeded()
   await page.screenshot({ path: resolve(SHOTS, 'replay-low-sample.png') })
+})
+
+
+test('5. 回测按钮永不灰：改阶梯参数仍可点，非法参数给人话提示', async ({ page }, testInfo) => {
+  watchErrors(page, testInfo)
+  const root = await openStrategy(page)
+
+  await root.locator('select[data-risk="betMode"]').selectOption('ladder')
+  await page.waitForTimeout(120)
+  await root.locator('input[data-risk="maxBet"]').fill('0')
+  await root.locator('input[data-risk="maxBet"]').press('Tab')
+  await page.waitForTimeout(120)
+
+  const run = root.locator('button[data-bt="run"]')
+  await expect(run).toBeEnabled()
+  await root.locator('.bt').scrollIntoViewIfNeeded()
+  await run.click()
+  await expect(root.locator('.bt-msg')).toContainText('单注上限')
+
+  // 补上上限后直接能出结果，全程按钮不灰
+  await root.locator('input[data-risk="maxBet"]').fill('5000')
+  await root.locator('input[data-risk="maxBet"]').press('Tab')
+  await page.waitForTimeout(120)
+  await expect(run).toBeEnabled()
+  await run.click()
+  await expect(root.locator('.bt-msg')).toContainText('回测完成：80 班')
+  await expect(root.locator('.bt-sum tbody tr')).toHaveCount(1)
 })

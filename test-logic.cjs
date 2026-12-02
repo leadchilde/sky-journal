@@ -13,6 +13,7 @@ const {
   normalizeBtCfg,
   normalizeRiskCfg,
   betSize,
+  betPlan,
   nextCooldown,
   dayKey,
   rollDaily,
@@ -22,10 +23,10 @@ const {
   ladderBlocked,
   ruinEstimate,
   playthrough,
-  parseRoundsJson,
-  mergeRounds,
   chartWindow,
   topByAbsNet,
+  migrateStrategyCfg,
+  STRAT_DEFAULTS,
 } = require('./sky-journal.user.js');
 
 let pass = 0;
@@ -276,10 +277,12 @@ ok('提前量阈值换算：leadMs=100 时目标等效 ×1.2→×1.1855', () => 
 
 // ---------- 回放回测（纯逻辑，不产生真实操作） ----------
 console.log('playthrough');
+// 真实站点约 60s 一班；单测里按 60s 间隔生成时间戳（同一天内）
+const T0 = Date.UTC(2026, 0, 2, 10, 0, 0);
 const mkRound = (i, safe, exploded = false) => ({
   id: 'bt' + i,
   n: 90000 + i,
-  at: i * 1000,
+  at: T0 + i * 60000,
   safe: exploded ? null : safe,
   exploded,
   players: [],
@@ -334,7 +337,7 @@ ok('止损触发：累计净额触线即停', () => {
   });
   assert.equal(r.rows.length, 3);
   assert.equal(r.finalNet, -3000);
-  assert.equal(r.stopReason, '触发止损 2500');
+  assert.equal(r.stopReason, '第 90002 班触发止损 2,500');
   assert.equal(r.ruined, false);
 });
 
@@ -348,30 +351,31 @@ ok('止盈触发：累计净额触线即停', () => {
   });
   assert.equal(r.rows.length, 3);
   assert.equal(r.finalNet, 654);
-  assert.equal(r.stopReason, '触发止盈 500');
+  assert.equal(r.stopReason, '第 90002 班触发止盈 500');
 });
 
-ok('破产判定：余额不够下一注就停，并记下第几班', () => {
+ok('资金亏光判定：余额不够下一注就停，并记下第几班', () => {
   const r = playthrough(many(20, null, true), { startBank: 2500, bet: 1000, target: 1.2, maxRounds: 20 });
   assert.equal(r.rows.length, 2);
   assert.equal(r.ruined, true);
   assert.equal(r.ruinedAt, 2);
   assert.equal(r.finalNet, -2000);
   assert.equal(r.finalBank, 500);
-  assert.ok(r.stopReason.startsWith('破产'));
+  assert.ok(/资金亏光/.test(r.stopReason));
 });
 
-ok('余额百分比：每班按当前余额重算注额', () => {
+ok('余额百分比：每班按当前余额重算注额（并按整百对齐）', () => {
   const r = playthrough(many(3, 2), {
     startBank: 10000,
     betMode: 'percent',
-    percent: 10,
+    percent: 25,
     target: 1.2,
     maxRounds: 3,
   });
-  assert.equal(r.rows[0].bet, 1000);
-  assert.equal(r.rows[1].bet, 1021);
-  assert.equal(r.rows[2].bet, 1044);
+  // 2500 → 余额涨到 10547，25% = 2636 → 向下对齐 2600 → 余额 11116，25% = 2779 → 2700
+  assert.equal(r.rows[0].bet, 2500);
+  assert.equal(r.rows[1].bet, 2600);
+  assert.equal(r.rows[2].bet, 2700);
 });
 
 ok('单注上限：固定押注也被 maxBet 截断', () => {
@@ -401,45 +405,80 @@ ok('参数归一化：越界值被钳制，不产生负资金', () => {
   assert.equal(all.rows.length, 12);
 });
 
-console.log('parseRoundsJson / mergeRounds');
-ok('导入 JSON：接受 {rounds:[...]}，坏条目跳过', () => {
-  const text = JSON.stringify({
-    rounds: [
-      { id: 'x1', n: 1, safe: 1.5 },
-      { id: '', safe: 2 },
-      { id: 'x2', n: 2, safeMultiplier: 2 },
-      { id: 'x3', n: 3, exploded: true },
-    ],
+console.log('回测风控：冷却 / 单日上限 / 会话时长 / 无时间戳降级');
+
+ok('回测连输冷却：冷却班不下注但班数照计，冷却结束后恢复下注', () => {
+  // 6 班全输，连输 2 班冷却 1 班（和实盘一样，连输计数不因冷却归零）：
+  // 第 1,2 班下注 → 连输 2 → 第 3 班冷却 → 第 4 班下注（连输 3）→ 第 5 班冷却 → 第 6 班下注（连输 4）
+  const r = playthrough(many(6, null, true), {
+    startBank: 100000,
+    bet: 1000,
+    target: 1.2,
+    maxRounds: 6,
+    cooldownAfter: 2,
+    cooldownRounds: 1,
   });
-  const p = parseRoundsJson(text);
-  assert.equal(p.ok, true);
-  assert.equal(p.rounds.length, 3);
-  assert.equal(p.skipped, 1);
-  assert.equal(p.rounds[1].safe, 2);
-  assert.equal(p.rounds[2].safe, null);
-  assert.equal(parseRoundsJson('不是 json').ok, false);
-  assert.equal(parseRoundsJson(JSON.stringify({ v: 1 })).ok, false);
+  assert.equal(r.rows.length, 6);
+  assert.deepEqual(
+    r.rows.map((x) => x.bet),
+    [1000, 1000, 0, 1000, 0, 1000]
+  );
+  assert.deepEqual(
+    r.rows.map((x) => !!x.cooling),
+    [false, false, true, false, true, false]
+  );
+  assert.equal(r.rows[2].net, 0);
+  assert.equal(r.coolingRounds, 2);
+  assert.equal(r.finalNet, -4000);
+  assert.equal(r.stopReason, '跑满 6 班');
 });
 
-ok('合并班次：按 id 去重，新班按时间接在后面，超出 400 截断', () => {
-  const merged = mergeRounds(
-    [{ id: 'a', at: 3 }, { id: 'b', at: 4 }],
-    [{ id: 'a', at: 1 }, { id: 'c', at: 2 }],
-    400
-  );
-  assert.equal(merged.length, 3);
-  assert.deepEqual(merged.map((r) => r.id), ['a', 'b', 'c']);
-  const capped = mergeRounds(
-    Array.from({ length: 400 }, (_, i) => ({ id: 'o' + i, at: i })),
-    [{ id: 'new', at: 999 }],
-    400
-  );
-  assert.equal(capped.length, 400);
-  assert.equal(capped[capped.length - 1].id, 'new');
-  assert.equal(capped[0].id, 'o1');
+ok('回测单日亏损上限：当日触线停止；跨日归零后继续', () => {
+  const base = { startBank: 100000, bet: 1000, target: 1.2, dailyLossLimit: 2000, maxRounds: 20 };
+  // 同一天连输 3 班 → 第 2 班触线（-2000）停止
+  const sameDay = many(5, null, true);
+  const a = playthrough(sameDay, base);
+  assert.equal(a.rows.length, 2);
+  assert.equal(a.stopReason, '第 90001 班触发单日亏损上限 2,000（当日净额 −2,000）');
+  // 第 1 天只输 1 班（-1000 不触线），第 2 班起跨日 → 当日归零；
+  // 次日再输 2 班才触线 → 共 3 班
+  const crossDay = many(5, null, true).map((x, i) => ({ ...x, at: x.at + (i >= 1 ? 24 * 3600 * 1000 : 0) }));
+  const b = playthrough(crossDay, base);
+  assert.equal(b.rows.length, 3);
+  assert.equal(b.stopReason, '第 90002 班触发单日亏损上限 2,000（当日净额 −2,000）');
 });
 
-// ---------- 注额模型 / 风控（执行器与回放共用） ----------
+ok('回测会话时长：首班到当前班超过上限即停', () => {
+  // 每 5 分钟一班，上限 10 分钟 → 第 1 班 0 分，第 2 班 5 分，第 3 班 10 分触线
+  const spaced = many(5, 2).map((x, i) => ({ ...x, at: T0 + i * 5 * 60000 }));
+  const r = playthrough(spaced, { startBank: 100000, bet: 1000, target: 1.2, maxRounds: 10, sessionMinutes: 10 });
+  assert.equal(r.rows.length, 2);
+  assert.equal(r.stopReason, '第 90002 班前触发会话时长上限 10 分钟');
+});
+
+ok('回测无时间戳：降级为不模拟单日上限 / 会话时长，并在结果里注明', () => {
+  const noTs = many(5, null, true).map((x) => ({ ...x, at: 0 }));
+  const r = playthrough(noTs, {
+    startBank: 100000,
+    bet: 1000,
+    target: 1.2,
+    maxRounds: 5,
+    dailyLossLimit: 2000,
+    sessionMinutes: 1,
+  });
+  // 两项都没生效：跑满 5 班
+  assert.equal(r.rows.length, 5);
+  assert.equal(r.stopReason, '跑满 5 班');
+  assert.ok(r.skippedRisk.includes('dailyLossLimit'));
+  assert.ok(r.skippedRisk.includes('sessionMinutes'));
+  assert.ok(r.riskNotice.includes('单日亏损上限'));
+  assert.ok(r.riskNotice.includes('会话时长'));
+  // 有时间戳时不该有降级说明
+  const okRun = playthrough(many(5, null, true), { startBank: 100000, bet: 1000, target: 1.2, maxRounds: 5 });
+  assert.equal(okRun.skippedRisk.length, 0);
+  assert.equal(okRun.riskNotice, '');
+});
+
 console.log('betSize / 冷却 / 单日上限 / 会话时长');
 const ladderCfg = {
   betMode: 'ladder',
@@ -468,6 +507,36 @@ ok('阶梯：连亏 N 班起逐班 ×factor', () => {
 ok('阶梯：单注上限封顶，赢后（streak=0）回落基础注额', () => {
   assert.equal(betSize({ ...ladderCfg, maxBet: 500 }, { bank: 1e6, lossStreak: 5 }), 500);
   assert.equal(betSize(ladderCfg, { bank: 1e6, lossStreak: 0 }), 100);
+});
+
+ok('注额一律对齐整百：所有模型都 floor(x/100)*100，最小 100', () => {
+  // 百分比 1.5% × 10000 = 150 → 100（站点会因非整百禁用登机）
+  assert.equal(betSize({ betMode: 'percent', percent: 1.5 }, { bank: 10000 }), 100);
+  assert.equal(betSize({ betMode: 'percent', percent: 1.55 }, { bank: 10000 }), 100);
+  assert.equal(betSize({ betMode: 'percent', percent: 12.34 }, { bank: 10000 }), 1200);
+  // 阶梯 100 × 1.5 = 150 → 100
+  assert.equal(
+    betSize({ betMode: 'ladder', bet: 100, ladderAfter: 1, ladderFactor: 1.5 }, { bank: 1e6, lossStreak: 1 }),
+    100
+  );
+  // 固定金额也收口，且不低于 100
+  assert.equal(betSize({ betMode: 'fixed', bet: 150 }, { bank: 1e6 }), 100);
+  assert.equal(betSize({ betMode: 'fixed', bet: 50 }, { bank: 1e6 }), 100);
+  // 上限同样按整百向下取
+  assert.equal(betSize({ betMode: 'fixed', bet: 1000, maxBet: 950 }, { bank: 1e6 }), 900);
+});
+
+ok('betPlan：给出原始注额与对齐标记（150 → 100 提示，300 不提示）', () => {
+  const a = betPlan({ betMode: 'ladder', bet: 100, ladderAfter: 1, ladderFactor: 1.5 }, { bank: 1e6, lossStreak: 1 });
+  assert.deepEqual(a, { raw: 150, bet: 100, aligned: true });
+  const b = betPlan({ betMode: 'ladder', bet: 200, ladderAfter: 1, ladderFactor: 1.5 }, { bank: 1e6, lossStreak: 1 });
+  assert.deepEqual(b, { raw: 300, bet: 300, aligned: false });
+  const c = betPlan({ betMode: 'fixed', bet: 1000 }, { bank: 1e6 });
+  assert.deepEqual(c, { raw: 1000, bet: 1000, aligned: false });
+  // 低于最低注额时抬到 100，属于「最低注额」而不是整百对齐，不提示
+  const d = betPlan({ betMode: 'percent', percent: 0.5 }, { bank: 10000 });
+  assert.equal(d.bet, 100);
+  assert.equal(d.aligned, false);
 });
 
 ok('冷却：连亏触线后开 M 班，逐班递减，关闭时恒为 0', () => {
@@ -531,7 +600,7 @@ ok('回放用阶梯：连亏升级、赢后回落', () => {
 });
 
 console.log('ruinEstimate');
-ok('破产概率：历史全输必打爆，并给出平均第几班', () => {
+ok('资金亏光概率：历史全输必亏光，并给出平均撑到第几班', () => {
   const allLose = many(10, null, true);
   const est = ruinEstimate(
     allLose,
@@ -543,7 +612,7 @@ ok('破产概率：历史全输必打爆，并给出平均第几班', () => {
   assert.ok(est.theory.prob > 0 && est.theory.prob <= 1);
 });
 
-ok('破产概率：理论抽样可复现；资金远超风险时 0% 打爆', () => {
+ok('资金亏光概率：理论抽样可复现；资金远超风险时 0% 亏光', () => {
   const allLose = many(10, null, true);
   const cfg = {
     startBank: 1000,
@@ -571,7 +640,7 @@ ok('破产概率：理论抽样可复现；资金远超风险时 0% 打爆', () 
   assert.equal(safe.theory.avgRuinRound, null);
 });
 
-ok('破产概率：没有历史记录时只给理论值', () => {
+ok('资金亏光概率：没有历史记录时只给理论值', () => {
   const est = ruinEstimate(
     [],
     { startBank: 10000, bet: 1000, betMode: 'fixed', target: 1.2, maxRounds: 5, maxBet: 10000, minBet: 100 },
@@ -604,6 +673,7 @@ ok('风控配置归一化：默认固定金额、阶梯默认关闭、越界钳�
   assert.equal(bad.sessionMinutes, 0);
 });
 
+
 console.log('chartWindow / topByAbsNet');
 ok('概览窗口：只取最近 N 班，N 大于记录数时按实际班数，非法 N 回默认 60', () => {
   const rounds = Array.from({ length: 80 }, (_, i) => ({ id: 'w' + i }));
@@ -633,6 +703,46 @@ ok('玩家精简：按净额绝对值取前 N，赢最多/输最多都算突出'
   assert.equal(topByAbsNet(players, 99).length, 6);
   assert.deepEqual(topByAbsNet([], 5), []);
   assert.equal(players.length, 6);
+});
+
+console.log('migrateStrategyCfg');
+ok('老配置 dryRun=true：迁移成回测模式，实盘子开关强制关闭', () => {
+  const c = migrateStrategyCfg({ dryRun: true, autoBoard: true, autoDeploy: true, bet: 2000, target: 1.5 });
+  assert.equal(c.backtestMode, true);
+  assert.equal(c.autoBoard, false);
+  assert.equal(c.autoDeploy, false);
+  assert.equal(c.bet, 2000);
+  assert.equal(c.target, 1.5);
+});
+
+ok('老配置 dryRun=false：保留实盘与原有自动开关；新 backtestMode=false 不被改回测', () => {
+  const a = migrateStrategyCfg({ dryRun: false, autoBoard: true, autoDeploy: false });
+  assert.equal(a.backtestMode, false);
+  assert.equal(a.autoBoard, true);
+  assert.equal(a.autoDeploy, false);
+  const b = migrateStrategyCfg({ backtestMode: false, autoBoard: true });
+  assert.equal(b.backtestMode, false);
+  assert.equal(b.autoBoard, true);
+  const d = migrateStrategyCfg({});
+  assert.equal(d.backtestMode, true);
+  assert.equal(d.autoBoard, false);
+  assert.equal(d.autoDeploy, false);
+});
+
+ok('新建配置默认自动登机/开伞打开；老配置保持原值，回测模式不再清空子开关', () => {
+  assert.equal(STRAT_DEFAULTS.autoBoard, true);
+  assert.equal(STRAT_DEFAULTS.autoDeploy, true);
+  assert.equal(STRAT_DEFAULTS.backtestMode, true);
+
+  // 老配置里明确存过 false：迁移后仍是 false，不会被新默认值翻成开
+  const old = migrateStrategyCfg({ backtestMode: false, autoBoard: false, autoDeploy: false });
+  assert.equal(old.autoBoard, false);
+  assert.equal(old.autoDeploy, false);
+
+  // 回测模式（非 dryRun 迁移）保留子开关原值，切换回实盘不会丢
+  const bt = migrateStrategyCfg({ backtestMode: true, autoBoard: true, autoDeploy: true });
+  assert.equal(bt.autoBoard, true);
+  assert.equal(bt.autoDeploy, true);
 });
 
 console.log(`\n全部通过：${pass} 项`);
