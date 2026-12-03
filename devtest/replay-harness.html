@@ -33,7 +33,7 @@
         var withPlayers = qs.get('players') === '1';
         var names = ['阿甲', '阿乙', '阿丙', '阿丁', '阿戊', '阿己', '阿庚', '阿辛'];
         for (var i = 0; i < count; i++) {
-          var s = Math.min(50, 0.95 / rnd());
+          var s = Math.min(50, 0.94 / rnd());
           var exploded = s < 1;
           var players = [];
           if (withPlayers) {
@@ -42,7 +42,7 @@
               var bet = 100 * (1 + (j % 5));
               var deploy = 1.0 + ((i * 7 + j * 3) % 20) / 10;
               var won = !exploded && deploy <= s;
-              var payout = won ? Math.floor(bet * deploy * (0.965 / 0.95)) : 0;
+              var payout = won ? Math.floor(bet * Math.round(deploy * 100) / 100) : 0;
               players.push({
                 id: 'p' + j,
                 name: names[j % names.length],
@@ -53,6 +53,8 @@
                 status: won ? 'landed' : 'crashed',
                 won: won,
                 payout: payout,
+                // 真实记录里 buildRecord 会写 sitePayout（站点帧原始赔付）
+                sitePayout: payout,
                 net: payout - bet,
               });
             }

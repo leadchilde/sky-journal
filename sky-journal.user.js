@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         跳伞航班记录仪
 // @namespace    dsh.local/sky-journal
-// @version      1.4.1
+// @version      1.4.2
 // @description  记录每一班「极限跳伞」：安全线、押注、开伞倍数、赔付与盈亏；策略执行器支持固定/百分比/连亏阶梯注额与风控；概览图可调窗口并悬停看数值；可离线回放并估算资金亏光概率。数据只存在本机。
 // @author       DSH
 // @license      MIT
@@ -19,12 +19,17 @@
   'use strict';
 
   /* ------------------------------------------------------------------ *
-   * 常量（来自站点前端 bundle：$C=.965 EC=.95 AC=$C/EC B4=100 D4=50）
+   * 常量（2026-12 核实：站点现行 bundle assets/index-C5dWnUw-*.js + 论坛 12,218 班实测）
+   * - 赔付 = floor(bet x round(m*100)/100 x h3)，h3=1：现行 bundle 无 0.965 加成
+   * - 机毁率由服务端生成，bundle 无常量；论坛 12,218 班开局机毁 813/12218 约 6.65%
+   *   （对 5% 是 z 约 8.4 排除，对 6% 是 z 约 3.0）→ 理论机毁率 6%，RTP = 1 - 0.06 = 94%
+   * - 旧的 0.965/0.95（RTP 96.5%）已失效
    * ------------------------------------------------------------------ */
-  const AC = 0.965 / 0.95;   // 0.965/0.95 = 1.015789…  赔付倍数 = m * AC
+  const AC = 1;              // 赔付加成系数（现行 bundle h3=1）
   const M_PER_UNIT = 100;    // 1.00x = 100 米
-  const MAX_MULT = 50;       // 安全线上限 50x = 5,000 米
-  const CRASH_MASS = 0.05;   // 5% 的班开局机毁
+  const MAX_MULT = 50;       // 安全线路上限 50x = 5,000 米
+  const CRASH_MASS = 0.06;   // 6% 的班开局机毁（实测见上）
+  const THEORY_RTP = 1 - CRASH_MASS; // 94%（= 1 - 机毁率，赔付无加成时 RTP 恒等于 1-p）
   const STORE_KEY = 'dsh.sky-journal.v1';
   const SIZE_KEY = 'dsh.sky-journal.size.v1';
   const CHART_WIN_KEY = 'dsh.sky-journal.chartw.v1';
@@ -52,8 +57,45 @@
   /* ------------------------------------------------------------------ *
    * 纯逻辑：从 socket state 构造一条回合记录
    * ------------------------------------------------------------------ */
+  /** 站点 i9：Math.floor(e * Math.round(s*100) / 100)（h3=1） */
   function payoutOf(bet, deployMult) {
-    return Math.floor(bet * deployMult * AC);
+    const m = Math.round(deployMult * 100) / 100;
+    return Math.floor(bet * m * AC);
+  }
+
+  /**
+   * 纯函数：从已记录班次估计站点参数（校验页「实测 vs 假设」的实测侧）。
+   * 机毁率按班；返还率只统计有玩家押注记录的班次（bet/payout 来自站点帧）。
+   */
+  function estimateSiteParams(rounds) {
+    const arr = Array.isArray(rounds) ? rounds : [];
+    let wagered = 0;
+    let returned = 0;
+    const ratios = []; // 站点真实 payout ÷ 无加成公式值 → 反推赔付系数
+    for (const r of arr) {
+      for (const pl of Array.isArray(r.players) ? r.players : []) {
+        const bet = Number(pl.bet) || 0;
+        const payout = Number(pl.payout) || 0;
+        wagered += bet;
+        returned += payout;
+        const deploy = Number(pl.deploy);
+        if (bet > 0 && deploy > 0 && Number.isFinite(pl.sitePayout) && pl.sitePayout > 0) {
+          const base = bet * (Math.round(deploy * 100) / 100);
+          if (base > 0) ratios.push(pl.sitePayout / base);
+        }
+      }
+    }
+    ratios.sort((a, b) => a - b);
+    const median = ratios.length ? ratios[Math.floor(ratios.length / 2)] : null;
+    const capped = arr.filter((r) => Number(r.safe) >= MAX_MULT - 1e-9).length;
+    return {
+      samples: arr.length,
+      crashRate: arr.length ? arr.filter((r) => r.exploded).length / arr.length : null,
+      rtp: wagered > 0 ? returned / wagered : null,
+      bonus: median, // 实测赔付系数（中位数），假设 AC
+      bonusSamples: ratios.length,
+      capRate: arr.length ? capped / arr.length : null,
+    };
   }
 
   function playerRow(p) {
@@ -76,6 +118,8 @@
       deploy,
       status,
       savedMs,
+      // 站点帧里的真实赔付：用来反推赔付公式（没有就退回公式估算）
+      sitePayout: Number.isFinite(p?.payout) ? Number(p.payout) : null,
     };
   }
 
@@ -98,7 +142,12 @@
         else if (p.status === 'crashed') won = false;
         else won = safe !== null && p.deploy <= safe;
       }
-      const payout = won && p.deploy !== null ? payoutOf(p.bet, p.deploy) : 0;
+      const payout =
+        won && p.deploy !== null
+          ? Number.isFinite(p.sitePayout)
+            ? p.sitePayout
+            : payoutOf(p.bet, p.deploy)
+          : 0;
       return { ...p, won, payout, net: payout - p.bet };
     });
 
@@ -204,8 +253,8 @@
 
     const thresholds = THRESHOLDS.map((t) => {
       const hit = safe.filter((s) => s >= t).length;
-      // 理论存活率：P(S>=t)=0.95/t（t<=50）
-      const theory = Math.min(1, 0.95 / t);
+      // 理论存活率：P(S>=t)=(1-机毁率)/t（t<=50）
+      const theory = Math.min(1, (1 - CRASH_MASS) / t);
       return {
         t,
         measured: total ? (hit + (t <= 1 ? crashes : 0)) / total : null,
@@ -1423,7 +1472,7 @@
       wagered,
       returned,
       actualRtp: wagered > 0 ? returned / wagered : null,
-      theoryRtp: 0.965,
+      theoryRtp: THEORY_RTP,
       ruined,
       ruinedAt,
       stopReason,
@@ -1515,7 +1564,7 @@
       const sample = [];
       for (let i = 0; i < horizon; i++) {
         const u = Math.max(1e-9, rng());
-        const safe = Math.min(MAX_MULT, 0.95 / u);
+        const safe = Math.min(MAX_MULT, (1 - CRASH_MASS) / u);
         const exploded = safe < 1;
         sample.push({ safe: exploded ? null : safe, exploded });
       }
@@ -2414,14 +2463,14 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
     html += `<div class="cards">
       ${card('班次', st.total, st.crashes ? `机毁 ${st.crashes}` : '')}
       ${card('安全线中位', st.medianSafe ? meters(st.medianSafe) : '—', st.p90 ? `P90 ${meters(st.p90)}` : '')}
-      ${card('机毁率', st.crashRate == null ? '—' : pct(st.crashRate), '理论 5%')}
+      ${card('机毁率', st.crashRate == null ? '—' : pct(st.crashRate), '理论 6%')}
       ${card('顶格 5,000m', st.cappedRate == null ? '—' : pct(st.cappedRate), '理论 1.9%')}
     </div>`;
     html += `<div class="cards">
       ${card('总押注', fmtCoin(agg.wagered))}
       ${card('总赔付', fmtCoin(agg.returned))}
       ${card('玩家净额', signed(agg.returned - agg.wagered))}
-      ${card('实际返还率', edge == null ? '—' : pct(1 + edge), '理论 96.5%')}
+      ${card('实际返还率', edge == null ? '—' : pct(1 + edge), '理论 94%')}
     </div>`;
 
     // 每班安全线图（窗口可选，悬停看数值）
@@ -2477,7 +2526,7 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
         ${card('总押注', fmtCoin(agg.wagered))}
         ${card('总赔付', fmtCoin(agg.returned))}
         ${card('整体净额', signed(agg.returned - agg.wagered))}
-        ${card('平均返还率', rtp == null ? '—' : pct(rtp), '理论 96.5%')}
+        ${card('平均返还率', rtp == null ? '—' : pct(rtp), '理论 94%')}
       </div>
       ${more}
       <table>
@@ -2550,10 +2599,64 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
         </tr>`;
       })
       .join('');
+    const est = estimateSiteParams(state.store.rounds);
+    const crashDiff = est.crashRate == null ? null : est.crashRate - CRASH_MASS;
+    const rtpDiff = est.rtp == null ? null : est.rtp - THEORY_RTP;
+    const bonusDiff = est.bonus == null ? null : est.bonus - AC;
+    const capTheory = (1 - CRASH_MASS) / MAX_MULT; // 顶格率理论值 = P(S≥50) = 0.94/50 ≈ 1.9%
+    const capDiff = est.capRate == null ? null : est.capRate - capTheory;
+    const fmtDiff = (d, unit) => (d == null ? '—' : (d > 0 ? '+' : '') + (unit === 'pp' ? (d * 100).toFixed(1) + 'pp' : d.toFixed(3) + '×'));
+    const cells = [
+      {
+        label: '开局机毁率',
+        measured: est.crashRate == null ? '—' : pct(est.crashRate),
+        note: `假设 ${pct(CRASH_MASS)}`,
+        diff: fmtDiff(crashDiff, 'pp'),
+        bad: crashDiff != null && Math.abs(crashDiff) > 0.02,
+        up: crashDiff > 0,
+      },
+      {
+        label: '实际返还率 (RTP)',
+        measured: est.rtp == null ? '—' : pct(est.rtp),
+        note: `假设 ${pct(THEORY_RTP)}`,
+        diff: fmtDiff(rtpDiff, 'pp'),
+        bad: rtpDiff != null && Math.abs(rtpDiff) > 0.02,
+        up: rtpDiff > 0,
+      },
+      {
+        label: '赔付加成系数',
+        measured: est.bonus == null ? '—' : est.bonus.toFixed(3) + '×',
+        note: `假设 ${AC.toFixed(2)}×（${est.bonusSamples || 0} 笔真实赔付反推）`,
+        diff: fmtDiff(bonusDiff, 'x'),
+        bad: bonusDiff != null && Math.abs(bonusDiff) > 0.01,
+        up: bonusDiff > 0,
+      },
+      {
+        label: '顶格 5,000 米',
+        measured: est.capRate == null ? '—' : pct(est.capRate, 2),
+        note: `理论 ${pct(capTheory, 2)}`,
+        diff: fmtDiff(capDiff, 'pp'),
+        bad: capDiff != null && Math.abs(capDiff) > 0.005,
+        up: capDiff > 0,
+      },
+    ];
+    const estRows = cells
+      .map(
+        (c) => `<tr>
+          <td class="l">${c.label}</td>
+          <td>${c.measured}</td>
+          <td>${c.note}</td>
+          <td class="${c.bad ? (c.up ? 'up' : 'dn') : ''}">${c.diff}</td>
+        </tr>`
+      )
+      .join('');
     return `
-      <table><thead><tr><th class="l">开伞阈值</th><th>达标</th><th>实测存活</th><th>理论 95/t</th><th>偏差</th></tr></thead>
+      <table><thead><tr><th class="l">实测 vs 假设</th><th>实测</th><th>假设</th><th>偏差</th></tr></thead>
+        <tbody>${estRows}</tbody></table>
+      <p class="hint">样本 ${est.samples} 班。假设来源：现行 bundle 赔付无加成（h3=1）+ 开局机毁率 6%（论坛 12,218 班实测 6.65%，对 5% 是 z≈8.4 排除）。RTP 只统计有押注记录的班次；赔付加成用站点帧里的真实 payout 反推（中位数）。偏差长期超过阈值说明假设过时，改脚本顶部常量即可。</p>
+      <table><thead><tr><th class="l">开伞阈值</th><th>达标</th><th>实测存活</th><th>理论 (1−6%)/t</th><th>偏差</th></tr></thead>
       <tbody>${rows}</tbody></table>
-      <p class="hint">理论值来自赔付常数（AC=0.965/0.95）推出的 P(S≥t)=0.95/t；样本少于 30 班时偏差很正常。</p>`;
+      <p class="hint">理论值按 P(S≥t)=(1−6%)/t（赔付无加成，RTP 94%）；样本少于 30 班时偏差很正常。</p>`;
   }
 
   function esc(s) {
@@ -2739,8 +2842,8 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
     const rk = runner.risk;
     const target = Number(c.target) || 1;
     return `胜率参考：目标 ×${target.toFixed(2)} 的理论存活率约 ${pct(
-      Math.min(1, 0.95 / target)
-    )}（含 5% 机毁）。期望返还固定 96.5%，不随倍数变化。单注按 100 的倍数对齐（最低 100）、上限 ${
+      Math.min(1, (1 - CRASH_MASS) / target)
+    )}（含 6% 机毁）。期望返还固定 94%（赔付无加成、机毁率 6%），不随倍数变化。单注按 100 的倍数对齐（最低 100）、上限 ${
       Number(rk.maxBet) > 0 ? fmtInt(rk.maxBet) : '不限'
     } 计算。`;
   }
@@ -2996,7 +3099,7 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
           : ''
       }
       ${r.sampleWarning ? `<p class="bt-warn">${r.sampleWarning}</p>` : ''}
-      <p class="hint">实际返还率对照理论 96.5%。「资金亏光」= 余额不够下一注所需金额，「最多亏了多少」括号里是占最初资金的比例。</p>
+      <p class="hint">实际返还率对照理论 94%（2026-12 核实：赔付无加成 + 机毁率 6%）。「资金亏光」= 余额不够下一注所需金额，「最多亏了多少」括号里是占最初资金的比例。</p>
       ${detail}`;
   }
 
@@ -3264,7 +3367,7 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
     }
 
     R.sub.textContent = `${st.total} 班 · ${state.store.rounds.reduce((a, r) => a + r.players.length, 0)} 人次`;
-    R.edge.textContent = edge == null ? '等待数据…' : `实际返还 ${pct(1 + edge)} · 理论 96.5%`;
+    R.edge.textContent = edge == null ? '等待数据…' : `实际返还 ${pct(1 + edge)} · 理论 94%`;
     if (passive && state.tab === 'strategy' && R.body.querySelector('.strat')) {
       // 帧刷新一律不重建策略/回测 DOM：只更新状态行、日志、按钮锁、数据源计数
       updateStrategyLive();
@@ -3590,9 +3693,12 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
       aggregate,
       stats,
       payoutOf,
+      estimateSiteParams,
       parseSocketFrame,
       growMultiplier,
       AC,
+      CRASH_MASS,
+      THEORY_RTP,
       btDefaults,
       riskDefaults,
       normalizeBetCfg,

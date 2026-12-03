@@ -5,9 +5,12 @@ const {
   aggregate,
   stats,
   payoutOf,
+  estimateSiteParams,
   parseSocketFrame,
   growMultiplier,
   AC,
+  CRASH_MASS,
+  THEORY_RTP,
   btDefaults,
   riskDefaults,
   normalizeBtCfg,
@@ -59,9 +62,15 @@ ok('非 engine.io 帧返回 null', () => {
 
 // ---------- 赔付 ----------
 console.log('payoutOf');
-ok('100 米 ×1.00 → 押 100 赔 101', () => assert.equal(payoutOf(100, 1), 101));
-ok('200 米 ×2.00 → 押 100 赔 203', () => assert.equal(payoutOf(100, 2), 203));
-ok('赔付常数 = 0.965/0.95', () => assert.ok(Math.abs(AC - 1.0157894736842106) < 1e-12));
+ok('现行赔付：押 100 ×1.00 → 100（无加成）', () => assert.equal(payoutOf(100, 1), 100));
+ok('现行赔付：押 100 ×2.00 → 200（无加成）', () => assert.equal(payoutOf(100, 2), 200));
+ok('现行赔付按 round(m*100)/100 取整：×1.234 → 押 100 赔 123', () =>
+  assert.equal(payoutOf(100, 1.234), 123));
+ok('常量与实测一致：AC=1、机毁率 6%、理论 RTP 94%', () => {
+  assert.equal(AC, 1);
+  assert.equal(CRASH_MASS, 0.06);
+  assert.ok(Math.abs(THEORY_RTP - 0.94) < 1e-12);
+});
 
 // ---------- 回放构造 ----------
 console.log('buildRecord');
@@ -103,6 +112,29 @@ ok('赢家赔付、输家归零', () => {
   assert.equal(b.net, -1000);
   assert.equal(c.won, false);
   assert.equal(c.net, -500);
+});
+
+ok('buildRecord 优先用站点帧里的真实 payout（没有才按公式估）', () => {
+  const withSite = (id, bet, deploy, payout) => ({
+    user: { id, name: id },
+    bet,
+    deployedMultiplier: deploy,
+    status: 'landed',
+    payout,
+  });
+  const rec = buildRecord({
+    phase: 'settled',
+    roundId: 'r2',
+    roundNumber: 1,
+    settledAt: 1,
+    safeMultiplier: 2,
+    planeExploded: false,
+    players: [withSite('u1', 100, 1.5, 999), withSite('u2', 100, 1.5, undefined)],
+  });
+  assert.equal(rec.players[0].payout, 999); // 站点真实值优先
+  assert.equal(rec.players[0].sitePayout, 999);
+  assert.equal(rec.players[1].payout, 150); // 缺失时按现行公式估算
+  assert.equal(rec.players[1].sitePayout, null);
 });
 
 ok('没有 status 时用 deploy<=safe 判定', () => {
@@ -175,7 +207,7 @@ const rnd = () => {
 };
 const rounds = [];
 for (let i = 0; i < 20000; i++) {
-  const s = Math.min(50, 0.95 / rnd());
+  const s = Math.min(50, 0.94 / rnd());
   const exploded = s < 1;
   const safe = exploded ? null : s;
   const mk = (id, name, bet, deploy) => ({
@@ -212,10 +244,10 @@ ok('玩家聚合：局数/胜负/盈亏', () => {
   assert.equal(agg.wagered, 20000 * 1500);
 });
 
-ok('实际返还率落在 96.5% 附近（±3pp）', () => {
+ok('实际返还率落在 94% 附近（±2pp）', () => {
   const agg = aggregate(rounds);
   const rtp = agg.returned / agg.wagered;
-  assert.ok(Math.abs(rtp - 0.965) < 0.02, `实测返还率 ${(rtp * 100).toFixed(1)}%`);
+  assert.ok(Math.abs(rtp - 0.94) < 0.02, `实测返还率 ${(rtp * 100).toFixed(1)}%`);
   assert.equal(crashed, rounds.filter((r) => r.exploded).length);
 });
 
@@ -223,12 +255,51 @@ ok('统计：机毁率、顶格、分位数', () => {
   const st = stats(rounds);
   assert.equal(st.total, 20000);
   assert.equal(st.crashes, crashed);
-  assert.ok(Math.abs(st.crashRate - 0.05) < 0.03, `机毁率 ${(st.crashRate * 100).toFixed(1)}%`);
+  assert.ok(Math.abs(st.crashRate - 0.06) < 0.03, `机毁率 ${(st.crashRate * 100).toFixed(1)}%`);
   assert.ok(st.medianSafe > 1.5 && st.medianSafe < 2.3, `中位数 ${st.medianSafe}`);
   assert.ok(st.p90 >= st.medianSafe);
   const t2 = st.thresholds.find((t) => t.t === 2);
-  assert.equal(t2.theory, 0.475);
-  assert.ok(Math.abs(t2.measured - 0.475) < 0.06, `m=2 实测 ${(t2.measured * 100).toFixed(1)}%`);
+  assert.ok(Math.abs(t2.theory - 0.47) < 1e-9);
+  assert.ok(Math.abs(t2.measured - 0.47) < 0.06, `m=2 实测 ${(t2.measured * 100).toFixed(1)}%`);
+});
+
+ok('estimateSiteParams：从已记录班次估计机毁率/返还率/赔付系数/顶格率', () => {
+  const est = estimateSiteParams(rounds);
+  assert.equal(est.samples, 20000);
+  assert.ok(Math.abs(est.crashRate - crashed / 20000) < 1e-12);
+  const agg = aggregate(rounds);
+  assert.ok(Math.abs(est.rtp - agg.returned / agg.wagered) < 1e-9);
+  // 注：生成样例没有 sitePayout 字段 → 赔付系数无法反推
+  assert.equal(est.bonus, null);
+  assert.equal(est.bonusSamples, 0);
+  // 顶格率理论 = P(S≥50) = 0.94/50 = 1.88%（论坛实测 1.96%，z≈0.65，相符）
+  assert.ok(Math.abs(est.capRate - 0.0188) < 0.006, `顶格率 ${(est.capRate * 100).toFixed(2)}%`);
+  // 空数据
+  const empty = estimateSiteParams([]);
+  assert.deepEqual(empty, {
+    samples: 0,
+    crashRate: null,
+    rtp: null,
+    bonus: null,
+    bonusSamples: 0,
+    capRate: null,
+  });
+});
+
+ok('赔付系数反推：站点真实 payout ÷ floor 前的 bet×round(m*100)/100', () => {
+  const mk = (payout, bet, deploy) => ({
+    exploded: false,
+    safe: deploy + 0.1,
+    players: [{ bet, deploy, payout, sitePayout: payout }],
+  });
+  // 无加成：150 / (100×1.5) = 1.0
+  assert.equal(estimateSiteParams([mk(150, 100, 1.5)]).bonus, 1);
+  // 旧版 1.015789 加成：152 / 150 ≈ 1.013（取整误差内）
+  const old = estimateSiteParams([mk(152, 100, 1.5)]).bonus;
+  assert.ok(Math.abs(old - 1.0133) < 0.001);
+  // 混合样本取中位数
+  const mixed = estimateSiteParams([mk(150, 100, 1.5), mk(300, 200, 1.5), mk(151, 100, 1.5)]);
+  assert.equal(mixed.bonus, 1);
 });
 
 ok('空数据不崩', () => {
@@ -239,19 +310,19 @@ ok('空数据不崩', () => {
   assert.equal(agg.players.length, 0);
 });
 
-// ---------- 分布校验（蒙特卡洛：按 0.95/U 生成，看 AC 是否让 EV 恒定） ----------
-ok('按 P(S>=m)=0.95/m 生成时，任意 m 的 EV≈0.95*AC=0.965', () => {
+// ---------- 分布校验（蒙特卡洛：按 0.94/U 生成，赔付无加成时 EV 应恒等于 0.94） ----------
+ok('按 P(S>=m)=0.94/m 生成时，任意 m 的 EV≈0.94（无加成）', () => {
   const N = 200000;
   const targets = [1, 1.2, 2, 5];
   const hits = Object.fromEntries(targets.map((t) => [t, 0]));
   for (let i = 0; i < N; i++) {
     const u = Math.random();
-    const s = Math.min(50, 0.95 / u); // 5% 概率 S<1（机毁）
+    const s = Math.min(50, 0.94 / u); // 6% 概率 S<1（机毁）
     for (const t of targets) if (s >= t) hits[t]++;
   }
   for (const t of targets) {
     const ev = (hits[t] / N) * t * AC;
-    assert.ok(Math.abs(ev - 0.965) < 0.012, `m=${t} 的 EV=${ev.toFixed(4)} 偏离 0.965`);
+    assert.ok(Math.abs(ev - 0.94) < 0.012, `m=${t} 的 EV=${ev.toFixed(4)} 偏离 0.94`);
   }
 });
 
@@ -297,7 +368,7 @@ ok('全赢：每班都赢，净额按赔付公式累加', () => {
   assert.equal(r.rows.length, 100);
   assert.ok(r.rows.every((x) => x.won && x.safe === 2));
   const per = payoutOf(1000, 1.5) - 1000;
-  assert.equal(per, 523);
+  assert.equal(per, 500); // 1000×1.5 无加成 → 净赚 500
   assert.equal(r.finalNet, per * 100);
   assert.equal(r.finalBank, 10000 + per * 100);
   assert.equal(r.wins, 100);
@@ -320,13 +391,13 @@ ok('全输：机毁班每班亏一注，最长连亏 = 班数', () => {
 ok('交替：赢输各半，净额 = 赢班净额 − 输班注额之和', () => {
   const alt = Array.from({ length: 10 }, (_, i) => (i % 2 === 0 ? mkRound(i, 2) : mkRound(i, null, true)));
   const r = playthrough(alt, { startBank: 10000, bet: 1000, target: 1.2, maxRounds: 10 });
-  const winNet = payoutOf(1000, 1.2) - 1000; // 218
+  const winNet = payoutOf(1000, 1.2) - 1000; // 200
   assert.equal(r.rows.length, 10);
   assert.equal(r.wins, 5);
   assert.equal(r.maxLossStreak, 1);
   assert.equal(r.finalNet, winNet * 5 - 1000 * 5);
-  // 峰值 10218，末值 6090
-  assert.equal(r.maxDrawdown, 10218 - 6090);
+  // 峰值 10200，末值 6000
+  assert.equal(r.maxDrawdown, 10200 - 6000);
   assert.ok(r.maxDrawdownPct > 0 && r.maxDrawdownPct < 1);
 });
 
@@ -353,7 +424,7 @@ ok('止盈触发：累计净额触线即停', () => {
     stopProfit: 500,
   });
   assert.equal(r.rows.length, 3);
-  assert.equal(r.finalNet, 654);
+  assert.equal(r.finalNet, 600);
   assert.equal(r.stopReason, '第 90002 班触发止盈 500');
 });
 
