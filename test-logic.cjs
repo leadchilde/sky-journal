@@ -17,7 +17,7 @@ const {
   normalizeRiskCfg,
   betSize,
   betPlan,
-  nextCooldown,
+  cooldownTick,
   modeFromHidden,
   boardWaitReady,
   retryDue,
@@ -511,8 +511,8 @@ ok('帧驱动重试：没排定就允许，未来时间不允许，到点/过点
 console.log('回测风控：冷却 / 单日上限 / 会话时长 / 无时间戳降级');
 
 ok('回测连输冷却：冷却班不下注但班数照计，冷却结束后恢复下注', () => {
-  // 6 班全输，连输 2 班冷却 1 班（和实盘一样，连输计数不因冷却归零）：
-  // 第 1,2 班下注 → 连输 2 → 第 3 班冷却 → 第 4 班下注（连输 3）→ 第 5 班冷却 → 第 6 班下注（连输 4）
+  // 6 班全输，连输 2 班冷却 1 班（连输计数在进入冷却时归零，重新数）：
+  // 第 1,2 班下注 → 连输 2 → 第 3 班冷却 → 第 4,5 班下注 → 连输 2 → 第 6 班冷却
   const r = playthrough(many(6, null, true), {
     startBank: 100000,
     bet: 1000,
@@ -524,11 +524,11 @@ ok('回测连输冷却：冷却班不下注但班数照计，冷却结束后恢�
   assert.equal(r.rows.length, 6);
   assert.deepEqual(
     r.rows.map((x) => x.bet),
-    [1000, 1000, 0, 1000, 0, 1000]
+    [1000, 1000, 0, 1000, 1000, 0]
   );
   assert.deepEqual(
     r.rows.map((x) => !!x.cooling),
-    [false, false, true, false, true, false]
+    [false, false, true, false, false, true]
   );
   assert.equal(r.rows[2].net, 0);
   assert.equal(r.coolingRounds, 2);
@@ -642,13 +642,91 @@ ok('betPlan：给出原始注额与对齐标记（150 → 100 提示，300 不�
   assert.equal(d.aligned, false);
 });
 
-ok('冷却：连亏触线后开 M 班，逐班递减，关闭时恒为 0', () => {
-  assert.equal(nextCooldown({ cooldownAfter: 2, cooldownRounds: 3 }, { lossStreak: 2, cooldownLeft: 0, wasCooling: false }), 3);
-  assert.equal(nextCooldown({ cooldownAfter: 2, cooldownRounds: 3 }, { lossStreak: 1, cooldownLeft: 0, wasCooling: false }), 0);
-  assert.equal(nextCooldown({ cooldownAfter: 2, cooldownRounds: 3 }, { cooldownLeft: 3, wasCooling: true }), 2);
-  assert.equal(nextCooldown({ cooldownAfter: 2, cooldownRounds: 3 }, { cooldownLeft: 1, wasCooling: true }), 0);
-  assert.equal(nextCooldown({ cooldownAfter: 0, cooldownRounds: 0 }, { lossStreak: 9, cooldownLeft: 0 }), 0);
-  assert.equal(nextCooldown({ cooldownAfter: 1, cooldownRounds: 0 }, { lossStreak: 5, cooldownLeft: 0 }), 0);
+ok('cooldownTick：连输 3 停 2 —— 冷却时计数归零，不出现 streak=8（论坛反馈的 bug）', () => {
+  // 持续输 20 班，全程喂 cooldownTick，记录每班状态
+  const cfg = { cooldownAfter: 3, cooldownRounds: 2 };
+  let st = { cooldownLeft: 0, lossStreak: 0 };
+  const trace = [];
+  let coolingRounds = 0;
+  let maxStreak = 0;
+  for (let i = 1; i <= 20; i++) {
+    const wasCooling = st.cooldownLeft > 0;
+    if (wasCooling) {
+      const out = cooldownTick(cfg, { ...st, wasCooling: true });
+      st = { cooldownLeft: out.cooldownLeft, lossStreak: out.lossStreak };
+      coolingRounds++;
+      trace.push({ i, action: 'cooling', streak: st.lossStreak, left: st.cooldownLeft });
+      continue;
+    }
+    const out = cooldownTick(cfg, { ...st, wasCooling: false, won: false });
+    st = { cooldownLeft: out.cooldownLeft, lossStreak: out.lossStreak };
+    maxStreak = Math.max(maxStreak, out.maxStreak);
+    trace.push({ i, action: 'bet', streak: out.maxStreak, enteredCool: out.cooldownLeft });
+  }
+
+  // 冷却只出现在 #4-5 / #9-10 / #14-15 / #19-20，共 8 班
+  const cooling = trace.filter((x) => x.action === 'cooling').map((x) => x.i);
+  assert.deepEqual(cooling, [4, 5, 9, 10, 14, 15, 19, 20]);
+  assert.equal(coolingRounds, 8);
+  // 真实连输长度最多到 3（进冷却后归零重新数）
+  assert.equal(maxStreak, 3);
+  // 冷却结束后从 1 重新数，而不是继续累加
+  const betStreaks = trace.filter((x) => x.action === 'bet').map((x) => x.streak);
+  assert.deepEqual(betStreaks, [1, 2, 3, 1, 2, 3, 1, 2, 3, 1, 2, 3]);
+  // 关键回归：全程不存在 streak>=4
+  assert.ok(trace.every((x) => x.streak <= 3));
+  // 进入冷却时计数已归零
+  assert.equal(st.lossStreak, 0);
+});
+
+ok('cooldownTick：不设冷却（cooldownRounds=0）时连输计数正常累加不清零', () => {
+  const cfg = { cooldownAfter: 3, cooldownRounds: 0 };
+  let st = { cooldownLeft: 0, lossStreak: 0 };
+  let maxStreak = 0;
+  for (let i = 0; i < 20; i++) {
+    const out = cooldownTick(cfg, { ...st, wasCooling: false, won: false });
+    st = { cooldownLeft: out.cooldownLeft, lossStreak: out.lossStreak };
+    maxStreak = Math.max(maxStreak, out.maxStreak);
+  }
+  assert.equal(st.lossStreak, 20);
+  assert.equal(maxStreak, 20);
+  assert.equal(st.cooldownLeft, 0);
+});
+
+ok('cooldownTick：赢一班把连输计数归零，冷却中计数不变', () => {
+  assert.deepEqual(cooldownTick({ cooldownAfter: 2, cooldownRounds: 2 }, { lossStreak: 1, won: true }), {
+    cooldownLeft: 0,
+    lossStreak: 0,
+    maxStreak: 0,
+  });
+  const inCool = cooldownTick({ cooldownAfter: 2, cooldownRounds: 2 }, { cooldownLeft: 2, lossStreak: 0, wasCooling: true });
+  assert.deepEqual(inCool, { cooldownLeft: 1, lossStreak: 0, maxStreak: 0 });
+});
+
+ok('cooldownTick：连亏触线后开 M 班，逐班递减，关闭时恒为 0', () => {
+  // 连输 2 班（已含当前班）→ 开 3 班冷却，计数归零
+  assert.deepEqual(cooldownTick({ cooldownAfter: 2, cooldownRounds: 3 }, { lossStreak: 1, wasCooling: false, won: false }), {
+    cooldownLeft: 3,
+    lossStreak: 0,
+    maxStreak: 2,
+  });
+  // 只连输 1 班 → 不冷却
+  assert.equal(
+    cooldownTick({ cooldownAfter: 2, cooldownRounds: 3 }, { lossStreak: 0, wasCooling: false, won: false }).cooldownLeft,
+    0
+  );
+  // 冷却递减
+  assert.equal(cooldownTick({ cooldownAfter: 2, cooldownRounds: 3 }, { cooldownLeft: 3, wasCooling: true }).cooldownLeft, 2);
+  assert.equal(cooldownTick({ cooldownAfter: 2, cooldownRounds: 3 }, { cooldownLeft: 1, wasCooling: true }).cooldownLeft, 0);
+  // 关掉冷却：任意连输都不开冷却
+  assert.equal(
+    cooldownTick({ cooldownAfter: 0, cooldownRounds: 0 }, { lossStreak: 9, wasCooling: false, won: false }).cooldownLeft,
+    0
+  );
+  assert.equal(
+    cooldownTick({ cooldownAfter: 1, cooldownRounds: 0 }, { lossStreak: 5, wasCooling: false, won: false }).cooldownLeft,
+    0
+  );
 });
 
 ok('单日净额：同日累加，跨日归零', () => {

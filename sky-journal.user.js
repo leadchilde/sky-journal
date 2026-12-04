@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         跳伞航班记录仪
 // @namespace    dsh.local/sky-journal
-// @version      1.4.2
+// @version      1.4.3
 // @description  记录每一班「极限跳伞」：安全线、押注、开伞倍数、赔付与盈亏；策略执行器支持固定/百分比/连亏阶梯注额与风控；概览图可调窗口并悬停看数值；可离线回放并估算资金亏光概率。数据只存在本机。
 // @author       DSH
 // @license      MIT
@@ -703,7 +703,7 @@
         runner.stats.returned += payout;
         runner.stats.net += net;
         if (won) runner.stats.wins++;
-        runner.lossStreak = won ? 0 : runner.lossStreak + 1;
+        // 连输计数统一由 cooldownTick 推进（下面「冷却按已结算班推进」那段），这里不再手改
         // live 执行器才会走到这里；回测不会启动执行器
         addDailyNet(net);
         runner.seenRounds++;
@@ -711,16 +711,27 @@
         stratLog(`#${r.n} 本班没押（跳过）`, 'n');
       }
 
-      // 冷却按「已结算的班」推进；冷却期不登机，但班数照跑
+      // 冷却按「已结算的班」推进；冷却期不登机，但班数照跑。
+      // 连输计数由 cooldownTick 统一推进：进入冷却时归零，冷却结束后要重新数满 N 班才会再冷却。
+      const ct = cooldownTick(runner.risk, {
+        cooldownLeft: runner.cooldownLeft,
+        lossStreak: runner.lossStreak,
+        wasCooling,
+        won,
+      });
       if (wasCooling) {
-        runner.cooldownLeft = nextCooldown(runner.risk, { cooldownLeft: runner.cooldownLeft, wasCooling: true });
+        runner.cooldownLeft = ct.cooldownLeft;
         if (!mine) {
           runner.seenRounds++;
           stratLog(`#${r.n} 冷却中，本班不登机（剩 ${runner.cooldownLeft} 班）`, 'n');
         }
       } else if (mine) {
-        runner.cooldownLeft = nextCooldown(runner.risk, { lossStreak: runner.lossStreak, wasCooling: false });
-        if (runner.cooldownLeft > 0) stratLog(`连亏 ${runner.lossStreak} 班，强制冷却 ${runner.cooldownLeft} 班`, 'dn');
+        runner.lossStreak = ct.lossStreak;
+        runner.cooldownLeft = ct.cooldownLeft;
+        if (ct.cooldownLeft > 0) {
+          runner.lossStreak = 0;
+          stratLog(`连亏 ${ct.maxStreak} 班，强制冷却 ${ct.cooldownLeft} 班（连输计数归零）`, 'dn');
+        }
       }
 
       checkStop();
@@ -1248,15 +1259,31 @@
   }
 
   /** 纯函数：一班的冷却状态推进。wasCooling=该班是否处于冷却期 */
-  function nextCooldown(cfg, ctx) {
+  /**
+   * 纯函数：一班的「连输计数 + 冷却」推进，实盘执行器与回测共用这一处，不复制逻辑。
+   * 语义：连输 N 班 → 冷却 M 班 → 连输计数归零，重新开始数。
+   *   ctx: { cooldownLeft, lossStreak, wasCooling, won }
+   *   → { cooldownLeft, lossStreak, maxStreak }
+   * - 冷却班：不下注、班数照计，冷却剩数递减，连输计数不变
+   * - 非冷却班：赢 → 计数归零；输 → 计数 +1
+   * - 计数达到 N 且 M>0 → 进入冷却 M 班，同时把计数归零（否则会「每输一班就冷却」刷成 streak=8）
+   * - maxStreak 是清零前的真实连输长度，供统计「最长连输」用，不因清零而失真
+   */
+  function cooldownTick(cfg, ctx) {
     const c = cfg && typeof cfg === 'object' ? cfg : {};
+    const x = ctx && typeof ctx === 'object' ? ctx : {};
     const after = Math.max(0, Math.floor(asNum(c.cooldownAfter, 0)));
     const rounds = Math.max(0, Math.floor(asNum(c.cooldownRounds, 0)));
-    const left = Math.max(0, Math.floor(asNum(ctx && ctx.cooldownLeft, 0)));
-    const streak = Math.max(0, Math.floor(asNum(ctx && ctx.lossStreak, 0)));
-    if (ctx && ctx.wasCooling) return left > 0 ? left - 1 : 0;
-    if (after > 0 && rounds > 0 && streak >= after) return rounds;
-    return 0;
+    const left = Math.max(0, Math.floor(asNum(x.cooldownLeft, 0)));
+    const streak = Math.max(0, Math.floor(asNum(x.lossStreak, 0)));
+    if (x.wasCooling) {
+      return { cooldownLeft: left > 0 ? left - 1 : 0, lossStreak: streak, maxStreak: streak };
+    }
+    const next = x.won ? 0 : streak + 1;
+    if (after > 0 && rounds > 0 && next >= after) {
+      return { cooldownLeft: rounds, lossStreak: 0, maxStreak: next };
+    }
+    return { cooldownLeft: 0, lossStreak: next, maxStreak: next };
   }
 
   /** 纯函数：本地日历日（按运行机器的时区） */
@@ -1370,8 +1397,8 @@
       const won = !exploded && safe >= c.target;
 
       if (cooling) {
-        // 冷却班：不下注，班数照计
-        cooldownLeft = nextCooldown(c, { cooldownLeft, wasCooling: true });
+        // 冷却班：不下注，班数照计，连输计数不变
+        cooldownLeft = cooldownTick(c, { cooldownLeft, wasCooling: true }).cooldownLeft;
         rows.push({
           i,
           n: roundNo,
@@ -1405,13 +1432,7 @@
       wagered += bet;
       returned += payout;
       dayNet += net;
-      if (won) {
-        wins++;
-        streak = 0;
-      } else {
-        streak++;
-        if (streak > maxLossStreak) maxLossStreak = streak;
-      }
+      if (won) wins++;
       if (bank > peak) peak = bank;
       const dd = peak - bank;
       if (dd > maxDrawdown) {
@@ -1433,8 +1454,11 @@
         cooling: false,
       });
 
-      // 连输冷却：和实盘一样在结算后推进
-      cooldownLeft = nextCooldown(c, { lossStreak: streak, wasCooling: false });
+      // 连输计数 + 冷却：与实盘同一个纯函数（进入冷却时计数归零，冷却结束后重新数）
+      const ct = cooldownTick(c, { lossStreak: streak, wasCooling: false, won });
+      streak = ct.lossStreak;
+      cooldownLeft = ct.cooldownLeft;
+      if (ct.maxStreak > maxLossStreak) maxLossStreak = ct.maxStreak;
 
       if (c.stopLoss > 0 && bank - c.startBank <= -c.stopLoss) {
         stopReason = fmtStop(roundNo, `触发止损 ${fmtInt(c.stopLoss)}`);
@@ -3706,7 +3730,7 @@ details summary { color: #9d8a70; font-size: 10px; cursor: pointer; }
       normalizeRiskCfg,
       betSize,
       betPlan,
-      nextCooldown,
+      cooldownTick,
       modeFromHidden,
       boardWaitReady,
       retryDue,

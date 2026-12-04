@@ -115,3 +115,31 @@ test('N. 回测应用风控：冷却班不下注、单日上限写明第几班�
   expect(coolingRows.length).toBeGreaterThan(0)
   expect(coolingRows.every((t) => t === '0' || t === '0.00')).toBe(true)
 })
+
+test('O. 连输 3 停 2：回测最长连输=3、冷却 8 班，不会刷成连输 8', async ({ page }) => {
+  // ?n=20&crash=1 → 确定性 20 班全机毁（全输），冷却节奏可精确断言
+  await page.goto(BASE + '?n=20&crash=1')
+  const root = page.locator(PANEL)
+  await expect(root.locator('.panel')).toBeVisible()
+  await root.locator('nav button[data-tab="strategy"]').click()
+
+  // 本金放大，20 班全输也不触发资金亏光，能跑满 20 班看清冷却节奏
+  await root.locator('input[data-risk="startBank"]').fill('100000')
+  await root.locator('input[data-cfg="bet"]').fill('1000')
+  await root.locator('input[data-cfg="maxRounds"]').fill('20')
+  // 默认止损 5000 会在第 5 班停下，测冷却节奏要关掉
+  await root.locator('input[data-cfg="stopLoss"]').fill('0')
+  await root.locator('input[data-risk="cooldownAfter"]').fill('3')
+  await root.locator('input[data-risk="cooldownRounds"]').fill('2')
+  await page.waitForTimeout(150)
+
+  await root.locator('.bt').scrollIntoViewIfNeeded()
+  await root.locator('button[data-bt="run"]').click()
+  await expect(root.locator('.bt-msg')).toContainText('回测完成')
+
+  // 「最多亏了多少 / 最长连输」表头下第 3 格是续输
+  await expect(root.locator('.bt-sum tbody tr td').nth(2)).toHaveText('3')
+  await expect(root.locator('.chartbar')).toContainText('冷却 8 班未下注')
+  // 没有出现 streak>=4 的连输
+  await expect(root.locator('.bt-sum tbody tr td').nth(2)).not.toHaveText('8')
+})

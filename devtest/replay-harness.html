@@ -32,9 +32,11 @@
         var count = Math.max(0, parseInt(qs.get('n'), 10) || 80);
         var withPlayers = qs.get('players') === '1';
         var names = ['阿甲', '阿乙', '阿丙', '阿丁', '阿戊', '阿己', '阿庚', '阿辛'];
+        // ?crash=1：全部机毁（确定性全输序列，给冷却/连输用例用）
+        var allCrash = qs.get('crash') === '1';
         for (var i = 0; i < count; i++) {
-          var s = Math.min(50, 0.94 / rnd());
-          var exploded = s < 1;
+          var s = allCrash ? 0.5 : Math.min(50, 0.94 / rnd());
+          var exploded = allCrash ? true : s < 1;
           var players = [];
           if (withPlayers) {
             var nPlayers = 6 + (i % 3);
